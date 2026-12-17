@@ -15,7 +15,7 @@ quer entender e responder sem sair do jogo.
 - Você responde em português e ele envia traduzido no chat
 - **Tradução offline** PT↔EN: depois de instalar os modelos
   uma vez, traduz sem internet e sem pesar (161 MB os dois
-  sentidos — nada de baixar 16 GB)
+  sentidos)
 - Overlay arrastável por cima do jogo, com histórico
 - Frases rápidas, notas pra salvar frase e voz pra texto
 - Janela do seu jeito: Compacta, Normal ou Tela cheia
