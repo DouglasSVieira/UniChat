@@ -1,0 +1,1700 @@
+#!/usr/bin/env python3
+"""
+UniChat - tradutor de chat de jogos (v1.0)
+v1.0: primeira versao publica. Nasceu das versoes de
+teste v15 a v25, testadas em chat real de jogo.
+v25 (teste): visual proprio "forja noturna" (referencias:
+HUD de jogo, Discord/Steam escuros e o Cavaleiro do
+Douglas): fundo indigo quase preto, ouro velho nos
+detalhes, verde-agua nas traducoes, escudo desenhado
+no topo e cartoes com borda. Janela do jeito que o
+usuario quiser, escolha salva em
+~/.config/unichat_visual.json: Compacta (menor, so o
+essencial), Normal (arrastavel e redimensionavel) e
+Tela cheia (Esc volta). Overlay no mesmo visual.
+v24: limpa sozinho quando o chat do jogo fecha. Depois
+de 5 capturas seguidas sem nenhuma linha de jogador
+(chat fechado / so lixo de textura na area), a tela de
+traducoes e o overlay sao limpos uma unica vez e volta
+pra "Aguardando chat...". Nao apaga historico, notas
+nem as linhas ja vistas (senao retraduzia tudo quando o
+chat reabrisse). Traducao que ainda estava na fila e
+descartada e liberada, pra nao sujar a tela depois da
+limpeza nem sumir pra sempre. Botao "Excluir nota" e
+"Excluir todas" no painel de Notas.
+v23: rede de seguranca + correcoes P0, depois de ler
+codigo aberto de tradutores que funcionam (OpenCircle
+MIT; AurexTranslator GPL so como ideia, sem copiar
+codigo; RSTGameTranslation so ideias do README):
+- "blood moon"/"pobx cash" na mensagem de jogador nao
+  sao mais descartados (linha de servidor sai pelo
+  formato/nome, nao pela palavra do assunto);
+- mensagem de uma palavra ("help", "gg") traduz;
+- nome nao e mais mutilado pelo cargo ("proplayer"
+  nao vira "player", "godlike" nao vira "like"): cargo
+  so casa como palavra separada ou entre colchetes;
+- linha so vira "vista" DEPOIS de traduzir com sucesso
+  (antes: se a traducao falhasse, sumia pra sempre);
+  enquanto traduz fica "em voo" pra nao duplicar, e
+  fila maior que 15 nao descarta mais o resto;
+- segunda leitura OCR com limiar tambem quando ALGUMA
+  linha de chat ficou de fora (antes so quando nenhuma
+  entrava, ex. a linha do [MOD] no video), mesclando
+  com a primeira sem duplicar, com espera de 2s entre
+  leituras extras pra nao dobrar o OCR toda captura.
+Testes automaticos em testes_unichat.py (rodar antes
+de cada versao): python3 testes_unichat.py
+v22: glossario Pobx (nome de item/mod nao traduz:
+High Voltage, Tactical AR, LSS-1, PoBx Cash etc. sao
+protegidos antes de traduzir e voltam intactos);
+historico no overlay (ultimas 50 traducoes com hora,
+salvas em ~/.config/unichat_historico.json, overlay
+mostra as ultimas 20 e tem botao Copiar historico).
+RapidOCR testado lado a lado: le o texto colorido, mas
+pesa ~500 MB de dependencias e leva ~2s por captura
+na VM de teste (o loop e de 0,4s) e cola as palavras
+sem espaco. Pesado/lento pro UniChat: mantido o
+Tesseract, que ja le o chat com a segunda leitura
+com limiar da v21.
+v21: overlay ja abre mostrando as ultimas traducoes
+(antes abria vazio: so mostrava traducao nova depois
+de aberto); area de captura mais alta (as linhas de
+baixo do chat, ex. [MOD] eeasygoing, ficavam fora);
+filtro aceita linha de mod/cargo com colchete garblado
+pelo OCR e linha de continuacao (frase quebrada em
+dois), sem abrir pra lixo de textura.
+v20: velocidade. Dedup com teto de 60 linhas recentes
+(antes comparava com TODAS as linhas da sessao e ia
+ficando lento com o tempo), beam=1 no offline, captura
+a cada 0,4s. Versao pequenininha no titulo e no topo.
+v19: traducao OFFLINE PT<->EN com modelos Argos/Opus-MT
+(161 MB os dois sentidos) rodando direto no CTranslate2,
+sem internet e sem o pacote pesado do Argos. Se o modelo
+offline nao estiver instalado, cai pro `trans` (internet)
+como antes. Nova aba de Notas: salvar frase traduzida pra
+copiar/usar depois. Base v18 intacta: auto-pausa, Alt+T,
+overlay arrastavel, frases rapidas, voz.
+Correcao da v11 (2026-12-11 01:41): na v11 o Detectar usava
+a area salva se ela existisse, entao a selecao nao aparecia
+— o Douglas clicou e nada abriu. A ideia dele era: o
+Detectar SEMPRE abre a caixa de selecao para registrar a
+area exata; depois disso, basta clicar em Iniciar que ele
+usa a area salva sozinho, todas as vezes. Entao agora:
+- Detectar = abre a selecao, registra e salva a area exata.
+- Iniciar = usa a area salva, sem precisar detectar de novo.
+"""
+import subprocess
+import threading
+import time
+import tkinter as tk
+from tkinter import ttk, scrolledtext
+import difflib
+import re
+import os
+import signal
+import queue
+import glob
+import json
+from collections import deque
+
+GEOMETRIA_FILE = os.path.expanduser("~/.config/tradutor_chat_geometria.txt")
+PID_FILE = os.path.expanduser("~/.config/tradutor_chat.pid")
+IDIOMAS_SAIDA = {
+    "English": "en",
+    "Espanhol": "es",
+    "Frances": "fr",
+    "Alemao": "de",
+    "Italiano": "it",
+    "Russo": "ru",
+    "Chines": "zh",
+}
+VERSAO = "v1.0"
+INTERVALO = 0.4  # segundos entre capturas (v20; era 0.8 na v19)
+
+# --- v25: visual "forja noturna" + modos de janela ---
+# Referencias misturadas de proposito pra nao parecer
+# clone de nenhum: HUD de jogo (contraste alto), apps
+# escuros tipo Discord/Steam (cartoes, pilulas) e o
+# Cavaleiro do Douglas (escudo + ouro velho).
+COR = {
+    "fundo": "#12101d",      # indigo quase preto
+    "cartao": "#1b1830",     # cartao sobre o fundo
+    "cartao2": "#241f42",    # cartao em destaque/hover
+    "borda": "#3a3266",
+    "ouro": "#d9a441",       # ouro velho (detalhe/acento)
+    "ouro_claro": "#f2c96d",
+    "texto": "#f3ead8",      # pergaminho
+    "suave": "#a79fc4",      # texto secundario
+    "traducao": "#5eead4",   # verde-agua: linha traduzida
+    "perigo": "#f87171",
+}
+VISUAL_FILE = os.path.expanduser("~/.config/unichat_visual.json")
+MODOS_JANELA = ("Compacta", "Normal", "Tela cheia")
+
+
+def normalizar_modo(modo):
+    """Modo salvo invalido cai pra Normal (nunca quebra)."""
+    return modo if modo in MODOS_JANELA else "Normal"
+
+
+def geometria_modo(modo, largura_tela, altura_tela):
+    """Tamanho/posicao de cada modo (None = tela cheia).
+
+    Compacta: menor, canto inferior direito.
+    Normal: tamanho de sempre, arrastavel/redimensionavel.
+    Tela cheia: sem geometria, usa -fullscreen do Tk.
+    """
+    modo = normalizar_modo(modo)
+    if modo == "Tela cheia":
+        return None
+    if modo == "Compacta":
+        w, h = 420, 360
+    else:
+        w, h = 560, 540
+    w = min(w, max(320, largura_tela - 20))
+    h = min(h, max(280, altura_tela - 40))
+    x = max(0, largura_tela - w - 16)
+    y = max(0, altura_tela - h - 36)
+    return f"{w}x{h}+{x}+{y}"
+
+
+def carregar_modo_janela(caminho=VISUAL_FILE):
+    try:
+        with open(caminho) as f:
+            return normalizar_modo(json.load(f).get("modo"))
+    except Exception:
+        return "Normal"
+
+
+def salvar_modo_janela(modo, caminho=VISUAL_FILE):
+    try:
+        os.makedirs(os.path.dirname(caminho), exist_ok=True)
+        with open(caminho, "w") as f:
+            json.dump({"modo": normalizar_modo(modo)}, f)
+        return True
+    except Exception:
+        return False
+
+def rodar(cmd, entrada=None, timeout=20):
+    try:
+        r = subprocess.run(cmd, input=entrada, capture_output=True,
+                           text=True, timeout=timeout)
+        return r.stdout.strip()
+    except Exception:
+        return ""
+
+# --- v19: traducao offline (Argos/Opus-MT via CTranslate2) ---
+# So PT<->EN tem modelo offline (161 MB). Outros idiomas e
+# qualquer falha caem pro `trans` online, igual a v18.
+_MODELOS = {}
+_MODELOS_LOCK = threading.Lock()
+_OFFLINE_OK = None  # None=nao testou, True/False depois
+
+def _achar_modelo(origem, destino):
+    padroes = [
+        os.path.expanduser(
+            f"~/.local/share/argos-translate/packages/translate-{origem}_{destino}*"),
+        os.path.expanduser(
+            f"~/tradutor-7dtd/modelos/translate-{origem}_{destino}*"),
+    ]
+    for padrao in padroes:
+        for pasta in sorted(glob.glob(padrao)):
+            if os.path.exists(os.path.join(pasta, "model", "model.bin")):
+                return pasta
+    return ""
+
+def _carregar_modelo(origem, destino):
+    """Carrega (uma vez so) o modelo offline do par, ou None."""
+    global _OFFLINE_OK
+    chave = (origem, destino)
+    with _MODELOS_LOCK:
+        if chave in _MODELOS:
+            return _MODELOS[chave]
+        modelo = None
+        pasta = _achar_modelo(origem, destino)
+        if pasta:
+            try:
+                import ctranslate2
+                import sentencepiece as spm
+                sp = spm.SentencePieceProcessor(
+                    model_file=os.path.join(pasta, "sentencepiece.model"))
+                tr = ctranslate2.Translator(
+                    os.path.join(pasta, "model"), device="cpu",
+                    inter_threads=1, intra_threads=2)
+                modelo = (sp, tr)
+            except Exception:
+                modelo = None
+        _MODELOS[chave] = modelo
+        if modelo:
+            _OFFLINE_OK = True
+        elif _OFFLINE_OK is None:
+            _OFFLINE_OK = False
+        return modelo
+
+def traduzir_offline(linhas, origem, destino):
+    """Traduz uma lista de linhas offline. Devolve lista do
+    mesmo tamanho, ou None se nao der (ai usa internet)."""
+    if (origem, destino) not in (("en", "pt"), ("pt", "en")):
+        return None
+    modelo = _carregar_modelo(origem, destino)
+    if not modelo:
+        return None
+    sp, tr = modelo
+    try:
+        # modelo treinado por frase: quebra frase longa em pedacos
+        pedacos, mapa = [], []
+        for i, linha in enumerate(linhas):
+            partes = [p.strip() for p in
+                      re.split(r"(?<=[.!?])\s+", linha) if p.strip()]
+            if not partes:
+                partes = [linha]
+            for parte in partes:
+                pedacos.append(parte)
+                mapa.append(i)
+        toks = [sp.encode(p, out_type=str) for p in pedacos]
+        res = tr.translate_batch(toks, beam_size=1)
+        saida = [""] * len(linhas)
+        for i, r in zip(mapa, res):
+            t = sp.decode(r.hypotheses[0]).replace("\u2581", " ").strip()
+            saida[i] = (saida[i] + " " + t).strip()
+        if any(saida):
+            return saida
+    except Exception:
+        pass
+    return None
+
+
+# --- v22: glossario Pobx -------------------------------------
+# Nome de item/mod/moeda do servidor NAO se traduz: "High
+# Voltage" virando "Alta Tensao" so confunde. Antes de
+# traduzir, cada termo vira um marcador (XG0X, XG1X...) que
+# o modelo offline mantem intacto (testado PT<->EN); depois
+# da traducao o termo original volta no lugar.
+# (termo no jogo, como o Douglas escreve em PT ou None)
+GLOSSARIO = (
+    ("Legendary Mod Token", None),
+    ("Ancient Mod Token", None),
+    ("God Mod Token", None),
+    ("Legendary Suppressor", None),
+    ("Surge Capacitor", "capacitor"),
+    ("Static Discharge", None),
+    ("Voltage Amplifier", None),
+    ("High Voltage", None),
+    ("Tactical AR", None),
+    ("Drum Magazine", "tambor"),
+    ("Muzzle Brake", "freio de boca"),
+    ("Fore Grip", None),
+    ("Full Auto", None),
+    ("Defender-Z", None),
+    ("LSS-1", None),
+    ("Overclock", None),
+    ("Hard Target", None),
+    ("Heavy Armor", None),
+    ("Perfection", None),
+    ("Nightmare Cash", None),
+    ("PoBx Cash", None),
+    ("PoBx Token", None),
+    ("PoBxPass", None),
+    ("PoBx Pass", None),
+    ("Mod Dust", None),
+    ("Upgrade Token", None),
+    ("Rift Stone", None),
+    ("Boss Arena", None),
+    ("Base Defense", None),
+    ("blood moon", "lua de sangue"),
+    ("God tier", None),
+    ("Ancient tier", None),
+    ("Legendary tier", None),
+    ("WTB", None),
+    ("WTS", None),
+    ("WTT", None),
+)
+
+def proteger_glossario(texto, origem, destino):
+    """Troca termo do glossario por marcador XG<n>X.
+
+    EN->PT: protege o termo do jogo. PT->EN: protege o termo
+    do jogo digitado em ingles e tambem a forma em PT
+    (ex.: "lua de sangue" volta como "blood moon").
+    Devolve (texto_protegido, [termo_pra_restaurar, ...]).
+    """
+    pares = []
+    for termo_jogo, termo_pt in GLOSSARIO:
+        if destino == "en" and termo_pt:
+            pares.append((termo_pt, termo_jogo))
+        pares.append((termo_jogo, termo_jogo))
+    pares.sort(key=lambda p: -len(p[0]))
+    restaurar = []
+    for procurar, volta in pares:
+        padrao = re.compile(r"(?<![A-Za-z0-9])" + re.escape(procurar)
+                            + r"(?![A-Za-z0-9])", re.IGNORECASE)
+        def troca(m, volta=volta):
+            # mantem a grafia que apareceu, exceto quando a
+            # forma em PT vira o termo do jogo
+            restaurar.append(volta if volta.lower() != m.group(0).lower()
+                             else m.group(0))
+            return f"XG{len(restaurar) - 1}X"
+        texto = padrao.sub(troca, texto)
+    return texto, restaurar
+
+def restaurar_glossario(texto, restaurar):
+    for i, termo in enumerate(restaurar):
+        texto = re.sub(rf"XG\s*{i}\s*X", termo, texto,
+                       flags=re.IGNORECASE)
+    return texto
+
+def traduzir(texto, origem, destino):
+    if not texto.strip():
+        return ""
+    protegido, restaurar = proteger_glossario(texto, origem, destino)
+    off = traduzir_offline([protegido], origem, destino)
+    if off and off[0]:
+        return restaurar_glossario(off[0], restaurar)
+    trad = rodar(["trans", "-b", "-no-ansi",
+                  f"{origem}:{destino}", "--", protegido])
+    return restaurar_glossario(trad, restaurar) if trad else trad
+
+def traduzir_lote(linhas, origem, destino):
+    """Lote do chat: offline primeiro, internet de reserva.
+    Glossario Pobx protegido linha a linha (v22)."""
+    protegidas, restaurares = [], []
+    for linha in linhas:
+        p, r = proteger_glossario(linha, origem, destino)
+        protegidas.append(p)
+        restaurares.append(r)
+    off = traduzir_offline(protegidas, origem, destino)
+    if off:
+        return [restaurar_glossario(t, r)
+                for t, r in zip(off, restaurares)]
+    bloco = "\n".join(protegidas)
+    trad = rodar(["trans", "-b", "-no-ansi",
+                  f"{origem}:{destino}", "--", bloco])
+    if not trad:
+        return []
+    return [restaurar_glossario(t, restaurares[i])
+            if i < len(restaurares) else t
+            for i, t in enumerate(trad.splitlines())]
+
+def ocr_area(geometria, alt=False):
+    img = "/tmp/tradutor_chat_cap.png"
+    rodar(["maim", "-g", geometria, img])
+    if not os.path.exists(img) or os.path.getsize(img) == 0:
+        return ""
+    # v8: amplia 2x em tons de cinza — a fonte do jogo e pequena
+    # e o tesseract erra muito no tamanho original. Se o
+    # ImageMagick nao estiver instalado, usa a original.
+    grande = "/tmp/tradutor_chat_cap2x.png"
+    if alt:
+        # v21: texto colorido (ciano do [MOD], nome em degrade)
+        # some no cinza normalizado. Limiar: texto claro vira
+        # preto no branco, o tesseract le bem melhor.
+        rodar(["convert", img, "-resize", "200%",
+               "-colorspace", "Gray", "-threshold", "55%",
+               "-negate", grande])
+    else:
+        rodar(["convert", img, "-resize", "200%",
+               "-grayscale", "Rec709Luminance", "-normalize", grande])
+    if os.path.exists(grande) and os.path.getsize(grande) > 0:
+        img = grande
+    return rodar(["tesseract", img, "stdout", "-l", "eng",
+                  "--psm", "6"])
+
+def limpar_linha_chat(linha):
+    """Tira o prefixo '[canal] Nome:' e deixa so a mensagem.
+
+    Formato do Pobx: '[na-pve-hard:2] missbaker<3: sounds good'
+    O OCR garbla o nome/canal diferente a cada captura, entao
+    traduzir e comparar com o prefixo junto so gera lixo e
+    repeticao. Sem prefixo, devolve a linha como esta.
+    """
+    l = re.sub(r"^\*\w+\*\s*", "", linha.strip())
+    l = re.sub(r"^[^A-Za-z0-9\[]+", "", l)
+    # O regex principal ja cobre cargo: "[canal] [Scavenger]
+    # Memnoch: mensagem" — o nome (com cargo) vai ate o ":".
+    l = _arrumar_colchetes(l) if "_arrumar_colchetes" in globals() else l
+    m = re.match(r"^\[[^\]]*\]\s*(?:\[[^\]]*\]\s*)?([^:]{1,30}):\s*(.*)$", l)
+    if m:
+        return m.group(2).strip()
+    m = re.match(r"^\s*(?:\*\w+\*\s*)?[\w .\-]{2,30}\s+:\s*(.*)$", l)
+    if m:
+        return m.group(1).strip()
+    return l
+
+def extrair_nome(linha):
+    """Nome do jogador antes dos dois pontos, sem [canal]/[cargo]."""
+    m = re.match(r"^\[[^\]]*\]\s*(?:\[[^\]]*\]\s*)?([^:]{1,30}):", linha.strip())
+    if m:
+        return m.group(1).strip()
+    m = re.match(r"^\s*(?:\*\w+\*\s*)?([\w .\-]{2,30})\s+:", linha)
+    return m.group(1).strip() if m else ""
+
+def normalizar(linha):
+    return re.sub(r"[^a-z0-9 ]", "", linha.lower()).strip()
+
+# v23: NAO filtrar pelo assunto da conversa. "blood moon",
+# "pobx cash" e "nightmare cash" sairam da lista: jogador
+# falando disso e justamente quem precisa de traducao.
+# Linha de servidor sai pelo formato (sem [canal] nome:)
+# ou pelo nome do remetente (IGNORAR_REMETENTE), nao pela
+# palavra que aparece na mensagem.
+IGNORAR_TEXTO = (
+    "arraste o mouse", "area definida", "chat detectado",
+    "bloco de construcao", "segure", "clique esquerd",
+    "para: <<", "<< global", "voce (en)", "voce (pt)",
+    "playtime", "spat out",
+    "entrou no jogo", "de servidor", "nlavtime", "tempo nlav",
+    "server restart", "--enable", "zombie kills",
+)
+IGNORAR_NOME = ("doug:", "[survivor] doug", "doug :")
+# Remetente que nao e jogador (anuncio do servidor formatado
+# como chat). Cargo [ADMIN] com nome de verdade continua.
+IGNORAR_REMETENTE = {"server", "system", "sistema", "pobx",
+                     "console", "announcement"}
+
+def eh_lixo(linha):
+    baixo = linha.lower().strip()
+    # v23: mensagem de uma palavra so ("help", "gg", "yes",
+    # "ok") e chat de verdade e traduz. Quem garante que e
+    # chat e o formato [canal] nome: (extrair_linhas_chat),
+    # nao a quantidade de palavras. Fragmento de textura
+    # continua fora pela proporcao de letras abaixo.
+    if len(baixo) < 2:
+        return True
+    if baixo.startswith(("|", "_", "@", "#", ":", ">")):
+        return True
+    letras = sum(c.isalpha() for c in linha)
+    if letras < 2:
+        return True
+    # v10: alucinacao de textura do fundo do jogo — linha com
+    # pouca letra de verdade (muitos simbolos/numeros/fragmentos)
+    # nao vai para a traducao.
+    if letras / max(1, len(linha.strip())) < 0.5:
+        return True
+    if any(t in baixo for t in IGNORAR_TEXTO):
+        return True
+    if any(n in baixo for n in IGNORAR_NOME):
+        return True
+    return False
+
+MAX_VISTAS = 60  # so as ultimas 60 linhas (chat mostra ~15)
+
+class VistasRecentes:
+    """Linhas ja traduzidas, com teto: guarda so as ultimas
+    MAX_VISTAS. Antes era um set que crescia a sessao inteira
+    e cada captura comparava com tudo (v20 corrige)."""
+    def __init__(self, teto=MAX_VISTAS):
+        self.teto = teto
+        self.fila = deque()
+        self.conjunto = set()
+    def add(self, n):
+        if not n or n in self.conjunto:
+            return
+        while len(self.fila) >= self.teto:
+            self.conjunto.discard(self.fila.popleft())
+        self.fila.append(n)
+        self.conjunto.add(n)
+    def __contains__(self, n):
+        return n in self.conjunto
+    def __iter__(self):
+        return iter(self.fila)
+    def __len__(self):
+        return len(self.fila)
+
+def ja_vista(linha, vistas):
+    n = normalizar(linha)
+    if not n:
+        return True
+    if n in vistas:  # acerto exato, instantaneo
+        return True
+    ln = len(n)
+    for v in vistas:
+        lv = len(v)
+        # pre-filtro: se os tamanhos sao muito diferentes, a
+        # semelhanca nunca passa de 0.72; nem compara
+        if 2 * min(ln, lv) <= 0.72 * (ln + lv):
+            continue
+        sm = difflib.SequenceMatcher(None, n, v)
+        if sm.quick_ratio() > 0.72 and sm.ratio() > 0.72:
+            return True
+    return False
+
+# v21: cargos que aparecem entre [canal] e o nome. O OCR garbla
+# colchete de texto colorido ([MOD] vermelho, nome em degrade,
+# mensagem ciano): "[MOD]" vira "(MOD)", "|MOD|", "MOD" etc.
+CARGOS = ("MOD", "ADMIN", "ANCIENT", "SURVIVOR", "VIP", "OWNER",
+          "HELPER", "STAFF", "GOD", "LEGEND", "ELITE", "PRO")
+
+def _arrumar_colchetes(linha):
+    """Normaliza colchete garblado pelo OCR no comeco da linha.
+    v22: so mexe no prefixo (antes dos dois pontos) — antes
+    trocava o primeiro "mod" da MENSAGEM por "[MOD]"
+    ("selling High Voltage mod?" virava "...Voltage[MOD]?")."""
+    l = linha.strip()
+    if ":" in l:
+        cabeca, _, resto = l.partition(":")
+        return _arrumar_prefixo(cabeca) + ":" + resto
+    return _arrumar_prefixo(l)
+
+def _arrumar_prefixo(l):
+    l = re.sub(r"^[|({\[Il1]+\s*", "[", l)
+    l = re.sub(r"\s*[|})\]]\s*(?=\[|\w)", "] ", l, count=2)
+    for cargo in CARGOS:
+        # v23: cargo so casa como palavra separada ou entre
+        # colchetes (mesmo garblados). Antes casava dentro do
+        # nome: "proplayer" virava "[PRO]player" e o nome
+        # saia "player"; "godlike" virava "like".
+        # Aceita: [MOD] / (MOD) / |MOD| / (MOD / MOD] / MOD
+        # sozinho. Recusa: proplayer, godlike, moderator.
+        padrao = (
+            rf"(?i)(?:[\[|({{]\s*{cargo}\s*[\]|)}}]"
+            rf"|[\[|({{]\s*{cargo}(?=\s|$)"
+            rf"|(?<![A-Za-z0-9]){cargo}\s*[\]|)}}]"
+            rf"|(?<![A-Za-z0-9]){cargo}(?![A-Za-z0-9]))"
+        )
+        l = re.sub(padrao, f"[{cargo}]", l, count=1)
+    return re.sub(r"\s+", " ", l).strip()
+
+def extrair_linhas_chat(texto):
+    """Texto do OCR -> [(nome, mensagem)] so de linha de chat.
+
+    Aceita: [canal] Nome: msg | [canal] [CARGO] Nome: msg |
+    [CARGO] Nome: msg | colchete garblado pelo OCR. Linha de
+    continuacao (frase quebrada em dois, comeca minuscula)
+    junta na anterior. O resto (placa, textura, HUD, servidor)
+    continua fora: sem [canal]/[cargo] + nome + ':' nao entra.
+    """
+    brutas = []
+    for linha in texto.splitlines():
+        if not linha.strip():
+            continue
+        l = _arrumar_colchetes(linha)
+        m = re.match(
+            r"^\[[^\]]{2,25}\]\s*(?:\[[A-Z]{2,12}\]\s*)?"
+            r"([^:]{2,30}):\s*\S", l)
+        if not m:
+            # so cargo, sem canal: "[MOD] eeasygoing: never had it"
+            m = re.match(
+                r"^\[(?:" + "|".join(CARGOS) + r")\]\s*"
+                r"([^:]{2,30}):\s*\S", l)
+        if m:
+            nome = extrair_nome(l) or m.group(1).strip()
+            # v23: anuncio de servidor formatado como chat sai
+            # pelo remetente, nao pelo assunto da mensagem.
+            if nome.strip().lower() in IGNORAR_REMETENTE:
+                continue
+            msg = limpar_linha_chat(l)
+            if msg:
+                brutas.append((nome, msg))
+            continue
+        # continuacao da frase anterior (quebra de linha do chat)
+        if brutas and re.match(r"^[a-z]", linha.strip()):
+            cont = linha.strip()
+            letras = sum(c.isalpha() for c in cont)
+            if (len(cont.split()) >= 3
+                    and letras / max(1, len(cont)) > 0.65
+                    and not any(t in cont.lower()
+                                for t in IGNORAR_TEXTO)):
+                nome, msg = brutas[-1]
+                if cont.lower() not in msg.lower():
+                    brutas[-1] = (nome, msg + " " + cont)
+    return brutas
+
+
+def _parece_chat(linha):
+    """Linha crua do OCR com cara de chat: comeca com
+    colchete/canal/cargo (mesmo garblado) e tem 'nome:'.
+    Linha de HUD/textura/servidor sem esse formato nao
+    conta, pra nao disparar a segunda leitura a toa."""
+    l = linha.strip()
+    if sum(c.isalpha() for c in l) < 4:
+        return False
+    if ":" not in l:
+        # OCR comeu os dois pontos do nome, mas canal/cargo
+        # ainda aparecem: cara de chat que ficou de fora.
+        return bool(re.match(r"^[|({\[Il1]", l)) and bool(
+            re.search(r"(?i)\bpve[- ]|bossarena|na-pve|eu-pve", l)
+            or any(re.search(
+                rf"(?i)(?<![A-Za-z0-9]){c}(?![A-Za-z0-9])", l)
+                for c in CARGOS))
+    cabeca = l.split(":", 1)[0]
+    if re.match(r"^[|({\[Il1]", l):
+        return True
+    if re.search(r"(?i)\bpve[- ]|bossarena|na-pve|eu-pve", cabeca):
+        return True
+    return any(re.search(rf"(?i)(?<![A-Za-z0-9]){c}(?![A-Za-z0-9])",
+                         cabeca) for c in CARGOS)
+
+
+def precisa_segunda_leitura(texto, brutas):
+    """v23: segunda leitura OCR (limiar) quando alguma linha
+    de chat ficou de fora — nao so quando nenhuma entrou.
+    Era o caso do video: 3 linhas entraram, a do [MOD]
+    (texto colorido) nao, e a leitura extra nunca rodava."""
+    suspeitas = sum(1 for l in texto.splitlines()
+                    if l.strip() and _parece_chat(l))
+    return suspeitas > len(brutas)
+
+
+def mesclar_linhas(principais, extras):
+    """Junta a segunda leitura na primeira sem duplicar:
+    linha extra so entra se a mensagem nao ja esta la
+    (comparacao normalizada/semelhante, igual ao dedup)."""
+    resultado = list(principais)
+    chaves = [normalizar(m) for _, m in resultado]
+    for nome, msg in extras:
+        if ja_vista(msg, chaves):
+            continue
+        resultado.append((nome, msg))
+        chaves.append(normalizar(msg))
+    return resultado
+
+
+def filtrar_novas(brutas, vistas, em_voo):
+    """Linhas que vao pra fila de traducao.
+
+    v23: NAO marca como vista aqui. Marca em `em_voo` (so
+    pra captura seguinte nao enfileirar a mesma linha de
+    novo enquanto traduz). Vista de verdade so depois da
+    traducao dar certo (confirmar_traduzidas); se falhar,
+    a linha e liberada e tenta de novo na proxima captura
+    em vez de sumir pra sempre na sessao."""
+    novas = []
+    for nome, linha in brutas:
+        if len(linha) > 200:
+            continue
+        # a propria fala do Doug nao traduz
+        if nome.strip().lower() in ("doug", "cavalhero6"):
+            continue
+        if eh_lixo(linha):
+            continue
+        if ja_vista(linha, vistas) or ja_vista(linha, em_voo):
+            continue
+        em_voo.add(normalizar(linha))
+        novas.append((nome, linha))
+    return novas
+
+
+def confirmar_traduzidas(linhas, traducoes, vistas, em_voo):
+    """Fecha o ciclo: tira de `em_voo` e so marca `vistas`
+    quem traduziu com sucesso. Devolve [(nome, linha,
+    traducao)] dos sucessos, na ordem. Falha (traducao
+    vazia/ausente) fica liberada pra tentar de novo."""
+    sucessos = []
+    for i, (nome, linha) in enumerate(linhas):
+        em_voo.discard(normalizar(linha))
+        t = traducoes[i] if i < len(traducoes) else ""
+        if t:
+            vistas.add(normalizar(linha))
+            sucessos.append((nome, linha, t))
+    return sucessos
+
+
+# v24: limpeza automatica quando o chat do jogo fecha.
+# Chat aberto = pelo menos uma linha de jogador na captura
+# (extrair_linhas_chat). So lixo de textura/HUD/servidor na
+# area conta como chat fechado: e esse lixo que sujava a
+# tela de traducoes. Depois de LIMITE_SEM_CHAT capturas
+# seguidas assim (~2s no intervalo de 0,4s), limpa UMA vez.
+LIMITE_SEM_CHAT = 5
+
+
+class DetectorChatFechado:
+    """Decide quando o chat fechou e a tela deve limpar.
+
+    atualizar(tem_chat) devolve True so na captura em que
+    o fechamento e detectado (transicao aberto -> fechado),
+    pra limpar uma unica vez e nao apagar a mensagem de
+    "aguardando" nas capturas seguintes. Antes do primeiro
+    chat da sessao nunca limpa: nao apaga as instrucoes
+    iniciais so porque o jogo abriu com o chat vazio.
+    Quando o chat volta, arma de novo pro proximo fechamento.
+    """
+
+    def __init__(self, limite=LIMITE_SEM_CHAT):
+        self.limite = limite
+        self.sem_chat = 0
+        self.ja_teve_chat = False
+        self.fechado = False
+
+    @property
+    def pausado(self):
+        """Auto-pausa: sem chat tempo suficiente pra parar
+        de enfileirar traducao (mesmo limite da limpeza)."""
+        return self.sem_chat >= self.limite
+
+    def atualizar(self, tem_chat):
+        if tem_chat:
+            self.sem_chat = 0
+            self.ja_teve_chat = True
+            self.fechado = False
+            return False
+        self.sem_chat += 1
+        if (self.ja_teve_chat and not self.fechado
+                and self.sem_chat >= self.limite):
+            self.fechado = True
+            return True
+        return False
+
+
+def liberar_linhas(linhas, em_voo):
+    """Tira linhas de `em_voo` sem marcar como vistas:
+    descartadas na limpeza, elas podem traduzir de novo
+    quando o chat reabrir, em vez de sumirem pra sempre."""
+    for _, linha in linhas:
+        em_voo.discard(normalizar(linha))
+
+
+def excluir_notas(notas, indice=None):
+    """Notas depois da exclusao, sem mexer na lista original.
+    indice=None exclui todas; indice valido exclui so aquela;
+    indice fora da lista devolve as notas como estavam."""
+    if indice is None:
+        return []
+    if 0 <= indice < len(notas):
+        return notas[:indice] + notas[indice + 1:]
+    return list(notas)
+
+
+def jogo_ativo():
+    nome = rodar(["xdotool", "getactivewindow", "getwindowname"])
+    return "7 Days" in nome
+
+def detectar_chat_jogo():
+    """Acha a janela do 7 Days e devolve a area do chat.
+
+    Tenta varios nomes (o titulo muda conforme Proton/versao:
+    "7 Days To Die", "7 Days to Die", so "7 Days"), depois a
+    janela ativa se for o jogo, e por ultimo a tela inteira.
+    O chat fica no canto superior esquerdo: 40% da largura
+    e 22% da altura.
+    """
+    wid = ""
+    for padrao in ("7 Days To Die", "7 Days to Die", "7 Days"):
+        achados = rodar(["xdotool", "search", "--name", padrao])
+        if achados:
+            wid = achados.splitlines()[0].strip()
+            break
+    if not wid:
+        # Janela ativa, se for o jogo
+        nome = rodar(["xdotool", "getactivewindow", "getwindowname"])
+        if "7 Days" in nome:
+            wid = rodar(["xdotool", "getactivewindow"])
+    if wid:
+        geo = rodar(["xdotool", "getwindowgeometry", "--shell", wid])
+        vals = {}
+        for linha in geo.splitlines():
+            if "=" in linha:
+                k, v = linha.split("=", 1)
+                vals[k.strip()] = v.strip()
+        try:
+            x, y = int(vals["X"]), int(vals["Y"])
+            w, h = int(vals["WIDTH"]), int(vals["HEIGHT"])
+            cw, ch = int(w * 0.38), int(h * 0.46)  # v21: era 0.34, cortava as linhas de baixo
+            return f"{cw}x{ch}+{x + 10}+{y + 5}"
+        except (KeyError, ValueError):
+            pass
+    # v7: sem janela do jogo, nao inventa area. Antes caia aqui
+    # para a tela inteira em silencio e o OCR lia o lugar errado.
+    return ""
+
+class TradutorApp:
+    def __init__(self, root):
+        self.root = root
+        root.title(f"UniChat {VERSAO} - tradutor de chat de jogos")
+        # v25 visual forja noturna (ver COR no topo)
+        root.configure(bg=COR["fundo"])
+        root.resizable(True, True)
+        root.minsize(380, 320)
+        estilo = ttk.Style(root)
+        try:
+            estilo.theme_use("clam")
+        except Exception:
+            pass
+        estilo.configure("TFrame", background=COR["fundo"])
+        estilo.configure("Card.TFrame", background=COR["cartao"],
+                         bordercolor=COR["borda"], relief="solid", borderwidth=1)
+        estilo.configure("TLabel", background=COR["fundo"], foreground=COR["texto"],
+                         font=("DejaVu Sans", 9))
+        estilo.configure("Suave.TLabel", background=COR["fundo"], foreground=COR["suave"],
+                         font=("DejaVu Sans", 8, "italic"))
+        estilo.configure("TButton", background=COR["cartao2"], foreground=COR["texto"],
+                         bordercolor=COR["borda"], lightcolor=COR["cartao2"],
+                         darkcolor=COR["cartao2"], padding=(7, 4),
+                         font=("DejaVu Sans", 9))
+        estilo.map("TButton", background=[("active", "#322a5e"), ("pressed", COR["ouro"])],
+                   foreground=[("pressed", "#1a1405")],
+                   bordercolor=[("active", COR["ouro"])])
+        estilo.configure("Accent.TButton", background=COR["ouro"], foreground="#1a1405",
+                         bordercolor=COR["ouro_claro"], lightcolor=COR["ouro"],
+                         darkcolor=COR["ouro"], padding=(10, 5),
+                         font=("DejaVu Sans", 9, "bold"))
+        estilo.map("Accent.TButton", background=[("active", COR["ouro_claro"])],
+                   foreground=[("active", "#1a1405")])
+        estilo.configure("TEntry", fieldbackground=COR["cartao"], foreground=COR["texto"],
+                         insertcolor=COR["traducao"], bordercolor=COR["borda"], padding=4)
+        estilo.configure("TMenubutton", background=COR["cartao2"], foreground=COR["texto"],
+                         arrowcolor=COR["ouro"], bordercolor=COR["borda"], padding=(6, 4))
+        self._estilo = estilo
+        root.attributes("-topmost", True)
+        # modo de janela salvo (Compacta/Normal/Tela cheia);
+        # aplicado de verdade no fim do __init__, quando os
+        # paineis que a Compacta esconde ja existem.
+        self.modo_janela = carregar_modo_janela()
+        try:
+            geo = geometria_modo(self.modo_janela,
+                                 root.winfo_screenwidth(),
+                                 root.winfo_screenheight())
+            root.geometry(geo or "560x540")
+        except Exception:
+            root.geometry("560x540")
+        root.bind("<Escape>", lambda e: self._sair_tela_cheia())
+
+        # PID file: o atalho Alt+Z usa esse arquivo para fechar
+        # exatamente este processo, sem depender de pgrep -f.
+        os.makedirs(os.path.dirname(PID_FILE), exist_ok=True)
+        with open(PID_FILE, "w") as f:
+            f.write(str(os.getpid()))
+        root.protocol("WM_DELETE_WINDOW", self.fechar)
+        signal.signal(signal.SIGTERM, lambda *a: self.fechar())
+        signal.signal(signal.SIGINT, lambda *a: self.fechar())
+
+        self.geometria = ""
+        self.rodando = False
+        self.vistas = VistasRecentes()
+        # v23: linhas enfileiradas/traduzindo (ainda nao vistas).
+        # So viram vistas depois da traducao dar certo.
+        self.em_voo = set()
+        # v24: detector de chat fechado (limpeza automatica)
+        # + geracao da tela: traducao enfileirada antes da
+        # limpeza nao pode sujar a tela depois dela.
+        self._detector_chat = DetectorChatFechado()
+        self._pausado_auto = False
+        self._geracao_limpeza = 0
+        self._ultima_leitura_extra = 0.0
+        # pendentes: normalizado -> faltas seguidas (descarta com 2)
+        self.pendentes = {}
+        self.fila_traducao = queue.Queue()
+        self.ultimas = []  # (original, traducao) recentes
+        # v22: historico (hora, nome, original, traducao),
+        # ultimas 50, salvo em disco pra nao perder ao fechar
+        self.historico = self._carregar_historico()
+        self.ultimas = [(o, t) for _, _, o, t in self.historico][-30:]
+        self.notas = self._carregar_notas()
+        if os.path.exists(GEOMETRIA_FILE):
+            self.geometria = open(GEOMETRIA_FILE).read().strip()
+            # v21: area salva antiga (352px) cortava as ultimas
+            # linhas do chat ([MOD] nao traduzia). Estica pra
+            # baixo ate 470px; o filtro estrito segura o resto.
+            m = re.match(r"(\d+)x(\d+)\+(\d+)\+(\d+)", self.geometria)
+            if m:
+                w, h, x, y = map(int, m.groups())
+                if h < 470:
+                    self.geometria = f"{w}x470+{x}+{y}"
+
+        # --- cabecalho: escudo desenhado + nome + versao ---
+        cab = tk.Frame(root, bg=COR["cartao"],
+                       highlightbackground=COR["ouro"], highlightthickness=1)
+        cab.pack(fill="x", padx=8, pady=(8, 4))
+        escudo = tk.Canvas(cab, width=44, height=48, bg=COR["cartao"],
+                           highlightthickness=0)
+        escudo.pack(side="left", padx=(8, 2), pady=4)
+        # escudo do Cavaleiro: contorno ouro, campo indigo,
+        # faixa verde-agua e o U do UniChat no centro
+        escudo.create_polygon(22, 3, 40, 9, 40, 24, 22, 45, 4, 24, 4, 9,
+                              fill=COR["cartao2"], outline=COR["ouro"], width=2)
+        escudo.create_polygon(22, 8, 35, 12, 35, 23, 22, 39, 9, 23, 9, 12,
+                              fill="", outline=COR["borda"], width=1)
+        escudo.create_line(9, 18, 35, 18, fill=COR["traducao"], width=2)
+        escudo.create_text(22, 29, text="U", fill=COR["ouro_claro"],
+                           font=("DejaVu Sans", 15, "bold"))
+        for rx, ry in ((7, 7), (37, 7), (22, 43)):  # rebites
+            escudo.create_oval(rx-2, ry-2, rx+2, ry+2,
+                               fill=COR["ouro"], outline="")
+        titulos = tk.Frame(cab, bg=COR["cartao"])
+        titulos.pack(side="left", fill="x", expand=True, pady=4)
+        tk.Label(titulos, text="UniChat", bg=COR["cartao"], fg=COR["texto"],
+                 font=("DejaVu Sans", 17, "bold"), anchor="w").pack(fill="x")
+        tk.Label(titulos,
+                 text=f"{VERSAO} \u00b7 tradutor de chat \u00b7 \u00a9 cavalhero6(Doug)",
+                 bg=COR["cartao"], fg=COR["suave"],
+                 font=("DejaVu Sans", 8, "italic"), anchor="w").pack(fill="x")
+        # pilula de status (Parado/Traduzindo/Aguardando)
+        self.status = tk.Label(cab, text="\u25cf Parado", bg=COR["cartao2"],
+                               fg=COR["suave"], font=("DejaVu Sans", 9, "bold"),
+                               padx=10, pady=4,
+                               highlightbackground=COR["borda"],
+                               highlightthickness=1)
+        self.status.pack(side="right", padx=10)
+        # filete ouro sob o cabecalho
+        tk.Frame(root, bg=COR["ouro"], height=2).pack(fill="x", padx=8)
+
+        topo = ttk.Frame(root)
+        topo.pack(fill="x", padx=8, pady=6)
+        ttk.Button(topo, text="Detectar", width=9,
+                   command=self.detectar_area).pack(side="left")
+        self._topo_opcionais = []
+        for rotulo, comando in (("Area", self.selecionar_area),
+                                ("Selecao", self.traduzir_selecao)):
+            botao = ttk.Button(topo, text=rotulo, width=len(rotulo)+1, command=comando)
+            botao.pack(side="left", padx=4)
+            self._topo_opcionais.append(botao)
+        ttk.Button(topo, text="Limpar", width=7,
+                   command=self.limpar).pack(side="left", padx=4)
+        self.btn_iniciar = ttk.Button(topo, text="\u25b6 Iniciar", width=10, style="Accent.TButton",
+                                      command=self.alternar)
+        self.btn_iniciar.pack(side="left", padx=6)
+        ttk.Button(topo, text="Fechar", width=7,
+                   command=self.fechar).pack(side="right")
+        # escolha do conforto: tamanho da janela
+        janela = ttk.Frame(root)
+        janela.pack(fill="x", padx=8, pady=(0, 2))
+        ttk.Label(janela, text="Janela:").pack(side="left")
+        self.modo_var = tk.StringVar(value=self.modo_janela)
+        ttk.OptionMenu(janela, self.modo_var, self.modo_janela,
+                       *MODOS_JANELA,
+                       command=self.aplicar_modo_janela).pack(side="left", padx=4)
+        self._dica_janela = ttk.Label(
+            janela,
+            text="Esc sai da tela cheia",
+            style="Suave.TLabel")
+        self._dica_janela.pack(side="left")
+        self._linha_janela = janela
+
+        cartao_log = tk.Frame(root, bg=COR["cartao"],
+                              highlightbackground=COR["borda"],
+                              highlightthickness=1)
+        cartao_log.pack(fill="both", expand=True, padx=8, pady=4)
+        tk.Label(cartao_log, text="\u2694  TRADUCOES", bg=COR["cartao"],
+                 fg=COR["ouro"], font=("DejaVu Sans", 8, "bold"),
+                 anchor="w").pack(fill="x", padx=8, pady=(5, 0))
+        self.log = scrolledtext.ScrolledText(cartao_log, wrap="word",
+                                             state="disabled", height=10,
+                                             bg=COR["cartao"], fg=COR["texto"],
+                                             font=("DejaVu Sans", 10),
+                                             insertbackground=COR["traducao"],
+                                             selectbackground=COR["ouro"],
+                                             selectforeground="#1a1405",
+                                             borderwidth=0, highlightthickness=0,
+                                             padx=8, pady=6)
+        self.log.pack(fill="both", expand=True)
+        # linha traduzida em verde-agua, resto em pergaminho
+        self.log.tag_configure("traducao", foreground=COR["traducao"],
+                               font=("DejaVu Sans", 10, "bold"))
+        self.log.tag_configure("aviso", foreground=COR["suave"],
+                               font=("DejaVu Sans", 9, "italic"))
+
+        ttk.Label(root, text="Responder em PT-BR (traduz para o idioma abaixo):").pack(anchor="w", padx=8)
+        linha = ttk.Frame(root)
+        linha.pack(fill="x", padx=8, pady=4)
+        self.idioma_var = tk.StringVar(value="English")
+        ttk.OptionMenu(linha, self.idioma_var,
+                       "English", *IDIOMAS_SAIDA.keys()).pack(side="left")
+        # v14: tecla do chat. Automatico = pela lista de jogos
+        # conhecidos; ou o usuario escolhe a tecla na mao.
+        ttk.Label(linha, text="Chat:").pack(side="left", padx=(6, 2))
+        self.tecla_var = tk.StringVar(value="Automatico")
+        ttk.OptionMenu(linha, self.tecla_var, "Automatico",
+                       "Automatico", "T", "Y", "U", "Enter").pack(side="left")
+        self.entrada = ttk.Entry(linha)
+        self.entrada.pack(side="left", fill="x", expand=True, padx=6)
+        self.entrada.bind("<Return>", lambda e: self.enviar())
+        ttk.Button(linha, text="Enviar", width=8, style="Accent.TButton", command=self.enviar).pack(side="left")
+        frases = ttk.Frame(root); frases.pack(fill="x", padx=8, pady=2)
+        self._frases = frases
+        _lista = ["Cuidado!","Me cura, por favor","Bom jogo!","Onde voce esta?",
+                  "Preciso de ajuda","Obrigado!","Vamos la","Espera um pouco"]
+        for _i in range(0, len(_lista), 4):  # 2 fileiras, nao corta
+            _fileira = ttk.Frame(frases); _fileira.pack(fill="x", pady=1)
+            for frase in _lista[_i:_i+4]:
+                ttk.Button(_fileira, text=frase, width=len(frase)+1,
+                           command=lambda f=frase: self.enviar_frase(f)).pack(side="left", padx=1)
+        extra = ttk.Frame(root); extra.pack(fill="x", padx=8, pady=(2, 8))
+        self._extra = extra
+        self.btn_voz = ttk.Button(extra, text="Falar (gravar)", width=14, command=self.alternar_voz); self.btn_voz.pack(side="left")
+        ttk.Button(extra, text="Overlay", width=8, command=self.modo_overlay).pack(side="left", padx=4)
+        ttk.Button(extra, text="Salvar frase", width=13, command=self.salvar_frase).pack(side="left", padx=4)
+        ttk.Button(extra, text="Notas", width=6, command=self.alternar_notas).pack(side="left")
+        ttk.Button(extra, text="Historico", width=10, command=self.modo_overlay).pack(side="left", padx=4)
+        # v19: painel de notas (escondido ate clicar em Notas)
+        self.painel_notas = ttk.Frame(root)
+        ttk.Label(self.painel_notas, text="Frases salvas (original -> traducao):").pack(anchor="w", padx=6)
+        self.lista_notas = tk.Listbox(self.painel_notas, height=6,
+                                      bg=COR["cartao"], fg=COR["texto"],
+                                      selectbackground=COR["ouro"],
+                                      selectforeground="#1a1405",
+                                      borderwidth=0, highlightthickness=1,
+                                      highlightbackground=COR["borda"])
+        self.lista_notas.pack(fill="x", padx=6, pady=2)
+        botoes_notas = ttk.Frame(self.painel_notas)
+        botoes_notas.pack(fill="x", padx=6, pady=2)
+        ttk.Button(botoes_notas, text="Copiar traducao", width=16, command=self.copiar_nota).pack(side="left")
+        ttk.Button(botoes_notas, text="Enviar pro jogo", width=16, command=self.enviar_nota).pack(side="left", padx=4)
+        ttk.Button(botoes_notas, text="Excluir nota", width=13, command=self.apagar_nota).pack(side="left")
+        ttk.Button(botoes_notas, text="Excluir todas", width=14, command=self.excluir_todas_notas).pack(side="left", padx=4)
+        self._notas_visivel = False
+        self._atualizar_lista_notas()
+        self._gravando_voz = None; self._overlay = None; self._overlay_txt = None
+
+        # Thread da fila: traduz em lote, sem travar o OCR.
+        threading.Thread(target=self.trabalhador_traducao,
+                         daemon=True).start()
+
+        if self.geometria:
+            self.escrever(f"Area salva: {self.geometria}\nClique em Iniciar ou aperte Alt+T.\n")
+        self.aplicar_modo_janela(self.modo_janela, salvar=False)
+        threading.Thread(target=self._avisar_offline, daemon=True).start()
+        threading.Thread(target=self._vigiar_tecla, daemon=True).start()
+
+
+    # ---------- v25: visual / modos de janela ----------
+    def _status(self, texto, cor=None):
+        try:
+            self.status.config(text=f"\u25cf {texto}",
+                               fg=cor or COR["suave"])
+        except Exception:
+            pass
+
+    def aplicar_modo_janela(self, modo, salvar=True):
+        """Compacta / Normal / Tela cheia, do jeito do usuario.
+
+        Compacta esconde frases rapidas e a fileira extra
+        (voz/overlay/notas) pra caber menor; Normal mostra
+        tudo e e arrastavel/redimensionavel; Tela cheia usa
+        -fullscreen e Esc volta pra Normal. A escolha fica
+        salva e vale na proxima abertura.
+        """
+        modo = normalizar_modo(modo)
+        self.modo_janela = modo
+        if getattr(self, "modo_var", None) is not None:
+            self.modo_var.set(modo)
+        if salvar:
+            salvar_modo_janela(modo)
+        compacta = modo == "Compacta"
+        for botao in getattr(self, "_topo_opcionais", []):
+            if compacta:
+                botao.pack_forget()
+            elif not botao.winfo_ismapped():
+                botao.pack(side="left", padx=4)
+        dica = getattr(self, "_dica_janela", None)
+        if dica is not None:
+            if compacta:
+                dica.pack_forget()
+            elif not dica.winfo_ismapped():
+                dica.pack(side="left")
+        for painel in (getattr(self, "_frases", None),
+                       getattr(self, "_extra", None)):
+            if painel is None:
+                continue
+            if compacta:
+                painel.pack_forget()
+            elif not painel.winfo_ismapped():
+                antes = getattr(self, "painel_notas", None)
+                if antes is not None and antes.winfo_ismapped():
+                    painel.pack(fill="x", padx=8, pady=2, before=antes)
+                else:
+                    painel.pack(fill="x", padx=8, pady=2)
+        try:
+            self.root.attributes("-fullscreen", modo == "Tela cheia")
+        except Exception:
+            pass
+        if modo == "Tela cheia":
+            try:
+                self.root.geometry(
+                    f"{self.root.winfo_screenwidth()}x"
+                    f"{self.root.winfo_screenheight()}+0+0")
+            except Exception:
+                pass
+        else:
+            try:
+                geo = geometria_modo(
+                    modo, self.root.winfo_screenwidth(),
+                    self.root.winfo_screenheight())
+                if geo:
+                    self.root.geometry(geo)
+            except Exception:
+                pass
+        self.root.resizable(True, True)
+        self.root.lift()
+
+    def _sair_tela_cheia(self):
+        if getattr(self, "modo_janela", "") == "Tela cheia":
+            self.aplicar_modo_janela("Normal")
+
+    # ---------- v22: historico ----------
+    HISTORICO_FILE = os.path.expanduser("~/.config/unichat_historico.json")
+
+    def _carregar_historico(self):
+        try:
+            with open(self.HISTORICO_FILE) as f:
+                dados = json.load(f)
+            return [tuple(h) for h in dados if len(h) == 4][-50:]
+        except Exception:
+            return []
+
+    def _gravar_historico(self):
+        try:
+            os.makedirs(os.path.dirname(self.HISTORICO_FILE), exist_ok=True)
+            with open(self.HISTORICO_FILE, "w") as f:
+                json.dump(self.historico[-50:], f, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def _registrar_historico(self, nome, original, traducao):
+        hora = time.strftime("%H:%M")
+        self.historico.append((hora, nome, original, traducao))
+        self.historico = self.historico[-50:]
+        self._gravar_historico()
+        return hora
+
+    def copiar_historico(self):
+        if not self.historico:
+            self.escrever("Historico vazio ainda.\n")
+            return
+        texto = "\n\n".join(
+            f"[{hora}] {nome + ': ' if nome else ''}{original}\n-> {traducao}"
+            for hora, nome, original, traducao in self.historico)
+        self.root.clipboard_clear()
+        self.root.clipboard_append(texto)
+        self.escrever(f"Historico copiado ({len(self.historico)} traducoes).\n")
+
+    # ---------- v19: notas ----------
+    NOTAS_FILE = os.path.expanduser("~/.config/unichat_notas.json")
+
+    def _carregar_notas(self):
+        try:
+            with open(self.NOTAS_FILE) as f:
+                dados = json.load(f)
+            return [tuple(n) for n in dados if len(n) == 2]
+        except Exception:
+            return []
+
+    def _gravar_notas(self):
+        try:
+            os.makedirs(os.path.dirname(self.NOTAS_FILE), exist_ok=True)
+            with open(self.NOTAS_FILE, "w") as f:
+                json.dump(self.notas, f, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def _atualizar_lista_notas(self):
+        self.lista_notas.delete(0, "end")
+        for original, traducao in self.notas:
+            self.lista_notas.insert("end", f"{original}  ->  {traducao}")
+
+    def salvar_frase(self):
+        if not self.ultimas:
+            self.escrever("Nenhuma frase traduzida ainda pra salvar.\n")
+            return
+        frase = self.ultimas[-1]
+        if frase in self.notas:
+            self.escrever("Essa frase ja esta nas notas.\n")
+            return
+        self.notas.append(frase)
+        self._gravar_notas()
+        self._atualizar_lista_notas()
+        self.escrever(f"Salva nas notas: {frase[0]} -> {frase[1]}\n")
+
+    def alternar_notas(self):
+        if self._notas_visivel:
+            self.painel_notas.pack_forget()
+        else:
+            self.painel_notas.pack(fill="x", padx=6, pady=4)
+            self._atualizar_lista_notas()
+        self._notas_visivel = not self._notas_visivel
+
+    def _nota_selecionada(self):
+        sel = self.lista_notas.curselection()
+        if not sel or sel[0] >= len(self.notas):
+            self.escrever("Selecione uma frase nas notas primeiro.\n")
+            return None
+        return self.notas[sel[0]]
+
+    def copiar_nota(self):
+        nota = self._nota_selecionada()
+        if not nota:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(nota[1])
+        self.escrever(f"Copiado: {nota[1]}\n")
+
+    def apagar_nota(self):
+        sel = self.lista_notas.curselection()
+        if not sel or sel[0] >= len(self.notas):
+            self.escrever("Selecione uma frase nas notas primeiro.\n")
+            return
+        self.notas = excluir_notas(self.notas, sel[0])
+        self._gravar_notas()
+        self._atualizar_lista_notas()
+        self.escrever("Nota excluida.\n")
+
+    def excluir_todas_notas(self):
+        if not self.notas:
+            self.escrever("Nenhuma nota pra excluir.\n")
+            return
+        quantas = len(self.notas)
+        self.notas = excluir_notas(self.notas)
+        self._gravar_notas()
+        self._atualizar_lista_notas()
+        self.escrever(f"{quantas} nota(s) excluida(s).\n")
+
+    def enviar_nota(self):
+        """Manda o original (EN) da nota direto pro chat do jogo."""
+        nota = self._nota_selecionada()
+        if not nota:
+            return
+        self.escrever(f"Voce (en): {nota[0]}\n")
+        threading.Thread(target=self._digitar_no_jogo,
+                         args=(nota[0],), daemon=True).start()
+
+    def _avisar_offline(self):
+        ok = _carregar_modelo("en", "pt") and _carregar_modelo("pt", "en")
+        msg = ("Traducao OFFLINE pronta (PT<->EN, sem internet).\n"
+               if ok else
+               "Modelo offline nao encontrado: usando internet (trans). "
+               "Rode o instalar-offline.sh pra baixar os modelos.\n")
+        self.root.after(0, self.escrever, msg)
+
+    def fechar(self):
+        """Fecha o programa de verdade e apaga o PID file."""
+        self.rodando = False
+        try:
+            if os.path.exists(PID_FILE):
+                os.remove(PID_FILE)
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+        os._exit(0)
+
+    def trabalhador_traducao(self):
+        """Consome a fila: junta as linhas novas e traduz tudo
+        numa so chamada ao `trans`, mostrando original + traducao
+        na ordem. O loop de OCR nunca espera por isso."""
+        while True:
+            try:
+                geracao, linhas = self.fila_traducao.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            # Junta mais linhas que chegaram no mesmo instante.
+            # v24: item de geracao velha (enfileirado antes da
+            # limpeza automatica) e descartado e liberado, pra
+            # nao sujar a tela limpa nem sumir pra sempre.
+            while True:
+                try:
+                    geracao_mais, mais = self.fila_traducao.get_nowait()
+                except queue.Empty:
+                    break
+                if geracao_mais == geracao:
+                    linhas.extend(mais)
+                else:
+                    liberar_linhas(mais, self.em_voo)
+            if geracao != self._geracao_limpeza:
+                liberar_linhas(linhas, self.em_voo)
+                continue
+            if not linhas:
+                continue
+            # v23: fila grande traduz em lotes de 15, sem
+            # descartar o resto (antes passava de 15 e o
+            # excedente sumia, ja marcado como visto).
+            # Vista so depois do sucesso; falha libera a
+            # linha pra proxima captura tentar de novo.
+            algum_sucesso = False
+            for ini in range(0, len(linhas), 15):
+                lote = linhas[ini:ini + 15]
+                trad_linhas = traduzir_lote(
+                    [l[1] for l in lote], "en", "pt")
+                # v24: chat fechou e a tela limpou enquanto
+                # traduzia: nao mostra, nao marca vista,
+                # libera pra traduzir quando o chat voltar.
+                if geracao != self._geracao_limpeza:
+                    liberar_linhas(linhas[ini:], self.em_voo)
+                    algum_sucesso = True  # nao e falha de traducao
+                    break
+                sucessos = confirmar_traduzidas(
+                    lote, trad_linhas, self.vistas, self.em_voo)
+                algum_sucesso = algum_sucesso or bool(sucessos)
+                for nome, linha, t in sucessos:
+                    self.ultimas.append((linha, t))
+                    self.ultimas = self.ultimas[-30:]
+                    hora = self._registrar_historico(nome, linha, t)
+                    quem = f"{nome}: " if nome else ""
+                    self.root.after(0, self.escrever,
+                                    f"[{hora}] {quem}{linha}\n-> {t}\n\n")
+            if not algum_sucesso:
+                # Traducao fora do ar: espera um pouco antes de
+                # liberar pra nova tentativa, pra nao martelar
+                # a cada captura de 0,4s.
+                time.sleep(2)
+
+    def _limpar_telas(self):
+        """Apaga a tela de traducoes e o overlay (so o visual)."""
+        self.log.config(state="normal")
+        self.log.delete("1.0", "end")
+        self.log.config(state="disabled")
+        txt = getattr(self, "_overlay_txt", None)
+        if txt:
+            txt.config(state="normal")
+            txt.delete("1.0", "end")
+            txt.config(state="disabled")
+
+    def limpar(self):
+        self._limpar_telas()
+        # v15: nao limpa self.vistas - limpar a tela nao pode
+        # fazer ele retraduzir o chat inteiro de novo
+        self.pendentes.clear()
+
+    def limpar_automatico(self):
+        """v24: chat do jogo fechou -> tela limpa, sem lixo.
+
+        So o visual: historico (disco), notas e linhas ja
+        vistas ficam, senao reabrir o chat retraduzia tudo
+        e o historico do overlay sumia. A geracao ja foi
+        avancada no loop ao detectar o fechamento, entao
+        traducao ainda na fila e descartada pelo trabalhador.
+        """
+        self._limpar_telas()
+        self.pendentes.clear()
+        # sem "->" no texto, escrever() nao poe no overlay:
+        # o overlay fica limpo de verdade, so a janela
+        # principal mostra o aviso de aguardando.
+        self.escrever("Chat fechado: traducoes limpas. "
+                      "Aguardando chat...\n")
+
+    def escrever(self, texto):
+        try:
+            self.log.config(state="normal")
+            # v25: original em pergaminho, traducao ("-> ...")
+            # em verde-agua negrito, aviso em cinza italico
+            for linha in texto.splitlines(keepends=True):
+                if linha.lstrip().startswith("->"):
+                    self.log.insert("end", linha, "traducao")
+                elif "->" in linha:
+                    antes, depois = linha.split("->", 1)
+                    self.log.insert("end", antes + "->")
+                    self.log.insert("end", depois, "traducao")
+                else:
+                    self.log.insert("end", linha)
+            self.log.see("end")
+            self.log.config(state="disabled")
+            if getattr(self,"_overlay_txt",None) and "->" in texto:
+                t=self._overlay_txt; t.config(state="normal"); t.insert("end",texto); t.see("end"); t.config(state="disabled")
+        except Exception:
+            pass
+
+    def detectar_area(self):
+        self._status("Detectando...", COR["ouro_claro"])
+        threading.Thread(target=self._detectar_area_thread, daemon=True).start()
+
+    def _amostrar(self):
+        """Esconde a janelinha e le uma amostra da area atual."""
+        try:
+            sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+            geo = geometria_modo(self.modo_janela, sw, sh)
+            if geo:
+                self.root.geometry(geo)
+        except Exception:
+            pass
+        self.root.withdraw()
+        self.root.after(400, self._amostra_chat)
+
+    def _detectar_area_thread(self):
+        geo = detectar_chat_jogo()
+        self.root.after(0, self._detectar_resultado, geo)
+
+    def _detectar_resultado(self, geo):
+        if not geo:
+            self._status("Nao detectado", COR["perigo"])
+            self.escrever("Nao achei a janela do 7 Days To Die aberta.\n"
+                          "Abra o jogo primeiro, ou use Selecionar area.\n")
+            return
+        self.geometria = geo
+        os.makedirs(os.path.dirname(GEOMETRIA_FILE), exist_ok=True)
+        open(GEOMETRIA_FILE, "w").write(geo)
+        self._status("Area OK", COR["traducao"])
+        self.escrever(f"Chat detectado: {geo}\n"
+                      "Escondendo a janelinha para ler uma amostra...\n")
+        self._amostrar()
+
+    def _amostra_chat(self):
+        """Uma leitura de teste logo apos detectar, para o
+        usuario ver na hora se a area esta certa. Roda na
+        thread da interface, com a janela escondida, para o
+        maim nao fotografar a propria janelinha."""
+        texto = ocr_area(self.geometria)
+        self.root.deiconify()
+        linhas = [limpar_linha_chat(l)
+                   for l in texto.splitlines() if l.strip()]
+        linhas = [l for l in linhas if l and not eh_lixo(l)]
+        if linhas:
+            amostra = "\n".join("  | " + l for l in linhas[:4])
+            self.escrever(f"Amostra do que li no chat:\n{amostra}\n"
+                          "Se for lixo, use Selecionar area.\n"
+                          "Se estiver certo, clique em Iniciar.\n")
+        else:
+            self.escrever("Amostra vazia: nao li nada nessa area.\n"
+                          "O chat pode estar vazio agora, ou a area "
+                          "esta errada — use Selecionar area.\n")
+
+    def traduzir_selecao(self):
+        self.escrever("Arraste o mouse sobre o texto que quer traduzir...\n")
+        self.root.withdraw()
+        time.sleep(0.3)
+        geo = rodar(["slop", "-f", "%wx%h+%x+%y", "-b", "3",
+                     "-c", "1,0,0,0.6"], timeout=60)
+        self.root.deiconify()
+        if not geo:
+            return
+        texto = ocr_area(geo)
+        brutas = [(extrair_nome(linha), limpar_linha_chat(linha))
+                  for linha in texto.splitlines() if linha.strip()]
+        # v23: mesmo caminho do loop (em voo, vista so depois)
+        novas = filtrar_novas(brutas, self.vistas, self.em_voo)
+        if novas:
+            self.fila_traducao.put((self._geracao_limpeza, novas))
+
+    def selecionar_area(self):
+        self.escrever("Arraste o mouse sobre o chat do jogo...\n")
+        self.root.withdraw()
+        time.sleep(0.3)
+        geo = rodar(["slop", "-f", "%wx%h+%x+%y", "-b", "3",
+                     "-c", "1,0,0,0.6"], timeout=60)
+        self.root.deiconify()
+        if geo:
+            self.geometria = geo
+            os.makedirs(os.path.dirname(GEOMETRIA_FILE), exist_ok=True)
+            open(GEOMETRIA_FILE, "w").write(geo)
+            self.escrever(f"Area definida: {geo}\n")
+
+    def alternar(self):
+        if not self.geometria:
+            # v7: a deteccao agora e assincrona (roda numa thread),
+            # entao nao da para iniciar no mesmo clique. Avisa e
+            # pede o segundo clique depois que detectar.
+            self.detectar_area()
+            self.escrever("Detectando o chat... quando aparecer "
+                          "\"Chat detectado\" no log, clique em "
+                          "Iniciar de novo.\n")
+            return
+        self.rodando = not self.rodando
+        if self.rodando:
+            self.btn_iniciar.config(text="\u25a0 Parar")
+            self._status("Traduzindo...", COR["traducao"])
+            threading.Thread(target=self.loop, daemon=True).start()
+        else:
+            self.btn_iniciar.config(text="\u25b6 Iniciar")
+            self._status("Parado", COR["suave"])
+
+    def loop(self):
+        # v7: sem a trava de "jogo ativo". Antes o OCR so rodava
+        # quando o jogo era a janela ativa, e a janelinha do
+        # tradutor (sempre por cima) pausava tudo quando clicada.
+        # Agora roda enquanto estiver em "Traduzindo...".
+        # Linhas novas vao direto para a fila na primeira vez
+        # que aparecem (sem esperar 2 capturas).
+        while self.rodando:
+            inicio = time.monotonic()
+            texto = ocr_area(self.geometria)
+            brutas = extrair_linhas_chat(texto)
+            # v23: segunda leitura com limiar quando ALGUMA
+            # linha de chat ficou de fora (antes so quando
+            # nenhuma entrava). Mescla sem duplicar e espera
+            # 2s entre leituras extras, pra linha ilegivel
+            # parada na tela nao dobrar o OCR toda captura.
+            agora = time.monotonic()
+            if (precisa_segunda_leitura(texto, brutas)
+                    and agora - self._ultima_leitura_extra >= 2):
+                self._ultima_leitura_extra = agora
+                brutas = mesclar_linhas(
+                    brutas,
+                    extrair_linhas_chat(
+                        ocr_area(self.geometria, alt=True)))
+            # v23: em voo agora, vista so depois de traduzir
+            novas = filtrar_novas(brutas, self.vistas, self.em_voo)
+            # v24: auto-pausa + limpeza automatica. Sem linha
+            # de jogador por 5 capturas = chat fechado (so
+            # lixo de textura na area): pausa, limpa a tela
+            # de traducoes e o overlay uma unica vez e so
+            # volta quando uma frase de jogador aparecer.
+            limpar_agora = self._detector_chat.atualizar(bool(brutas))
+            if brutas:
+                if self._pausado_auto:
+                    self._pausado_auto = False
+                    self.root.after(0, self._status, "Traduzindo...", COR["traducao"])
+            elif self._detector_chat.pausado and not self._pausado_auto:
+                self._pausado_auto = True
+                self.root.after(0, self._status, "Aguardando chat...", COR["ouro_claro"])
+            if limpar_agora:
+                # avanca a geracao JA, nesta thread: traducao
+                # ainda na fila/traduzindo e descartada pelo
+                # trabalhador em vez de sujar a tela limpa
+                self._geracao_limpeza += 1
+                self.root.after(0, self.limpar_automatico)
+            if novas and not self._pausado_auto:
+                self.fila_traducao.put((self._geracao_limpeza, novas))
+            # Espera o resto do intervalo, sem acumular atraso
+            decorrido = time.monotonic() - inicio
+            time.sleep(max(0.05, INTERVALO - decorrido))
+
+
+    def enviar_frase(self, frase):
+        self.entrada.delete(0,"end"); self.entrada.insert(0,frase); self.enviar()
+    def modo_overlay(self):
+        if not self.geometria:
+            self.escrever("Selecione a area do chat primeiro.\n"); return
+        import re as _re
+        m=_re.match(r"(\d+)x(\d+)\+(\d+)\+(\d+)",self.geometria)
+        if not m: return
+        w,h,x,y=map(int,m.groups())
+        if self._overlay:
+            self._overlay.destroy(); self._overlay=None; self._overlay_txt=None; return
+        ov=tk.Toplevel(self.root); ov.overrideredirect(True)
+        ov.attributes("-alpha",0.88); ov.attributes("-topmost",True)
+        ov.geometry(f"{w}x170+{x}+{min(y+h+10, max(0, ov.winfo_screenheight()-190))}"); ov.configure(bg=COR["fundo"], highlightbackground=COR["ouro"], highlightthickness=1)
+        txt=tk.Text(ov,bg=COR["fundo"],fg=COR["traducao"],wrap="word",font=("DejaVu Sans",11,"bold"),padx=10,pady=8,highlightthickness=0,borderwidth=0,selectbackground=COR["ouro"],selectforeground="#1a1405")
+        barra=tk.Frame(ov,bg=COR["cartao"]); barra.pack(fill="x")
+        tk.Label(barra,text="\u2694 UniChat",bg=COR["cartao"],fg=COR["ouro"],font=("DejaVu Sans",8,"bold")).pack(side="left",padx=6)
+        self._ov_fonte=[11]; self._ov_alpha=[0.88]
+        def fonte(d):
+            self._ov_fonte[0]=max(8,min(20,self._ov_fonte[0]+d))
+            txt.config(font=("DejaVu Sans",self._ov_fonte[0],"bold"))
+        def alpha(d):
+            self._ov_alpha[0]=max(0.3,min(1.0,self._ov_alpha[0]+d))
+            ov.attributes("-alpha",self._ov_alpha[0])
+        def limpar_ov():
+            txt.config(state="normal"); txt.delete("1.0","end"); txt.config(state="disabled")
+        for rot,fn in [("A-",lambda:fonte(-1)),("A+",lambda:fonte(1)),("Transparencia",lambda:alpha(-0.1)),("Solido",lambda:alpha(0.1)),("Limpar",limpar_ov),("Copiar historico",self.copiar_historico)]:
+            tk.Button(barra,text=rot,command=fn,bg=COR["cartao2"],fg=COR["texto"],activebackground=COR["ouro"],activeforeground="#1a1405",font=("DejaVu Sans",8),borderwidth=0,padx=6,pady=2).pack(side="left",padx=1,pady=2)
+        txt.pack(fill="both",expand=True); txt.config(state="disabled")
+        def ini(e): ov._dx,ov._dy=e.x_root-ov.winfo_x(),e.y_root-ov.winfo_y()
+        def mov(e): ov.geometry(f"+{e.x_root-ov._dx}+{e.y_root-ov._dy}")
+        txt.bind("<ButtonPress-1>",ini); txt.bind("<B1-Motion>",mov)
+        grip=tk.Label(ov,text="◢",bg=COR["fundo"],fg=COR["ouro"],cursor="bottom_right_corner")
+        grip.place(relx=1.0,rely=1.0,anchor="se")
+        def rini(e): ov._rw,ov._rh,ov._rx,ov._ry=ov.winfo_width(),ov.winfo_height(),e.x_root,e.y_root
+        def rmov(e): ov.geometry(f"{max(200,ov._rw+e.x_root-ov._rx)}x{max(60,ov._rh+e.y_root-ov._ry)}")
+        grip.bind("<ButtonPress-1>",rini); grip.bind("<B1-Motion>",rmov)
+        self._overlay,self._overlay_txt=ov,txt
+        # v21: ja abre mostrando as ultimas traducoes (antes
+        # abria vazio e so mostrava traducao feita depois)
+        # v22: historico com hora, ultimas 20 (salvo em disco,
+        # entao continua la mesmo fechando e abrindo o UniChat)
+        txt.config(state="normal")
+        txt.insert("end", f"UniChat {VERSAO} - historico\n\n")
+        if self.historico:
+            for hora, nome, original, traducao in self.historico[-20:]:
+                quem = f"{nome}: " if nome else ""
+                txt.insert("end", f"[{hora}] {quem}{original}\n-> {traducao}\n\n")
+        else:
+            txt.insert("end", "aguardando traducoes...\n")
+        txt.see("end"); txt.config(state="disabled")
+        ov.lift()
+        self.escrever("Overlay ligado: arrasta ele pra onde quiser.\n")
+    def alternar_voz(self):
+        if self._gravando_voz is None:
+            self._gravando_voz=subprocess.Popen(["arecord","-f","cd","/tmp/tradutor_voz.wav"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            self.btn_voz.config(text="Parar e enviar"); self.escrever("Gravando...\n")
+        else:
+            proc,self._gravando_voz=self._gravando_voz,None; proc.terminate()
+            self.btn_voz.config(text="Falar (gravar)")
+            threading.Thread(target=self._processar_voz,daemon=True).start()
+    def _processar_voz(self):
+        modelo=os.path.expanduser("~/whisper/ggml-tiny.bin")
+        saida=rodar(["whisper-cli","-m",modelo,"-l","pt","-nt","-np","-f","/tmp/tradutor_voz.wav"],timeout=120)
+        texto=" ".join(saida.split()).strip()
+        if not texto or "background" in texto.lower():
+            self.root.after(0,self.escrever,"Nao ouvi nada do microfone.\n"); return
+        def preencher():
+            self.entrada.delete(0,"end"); self.entrada.insert(0,texto); self.enviar()
+        self.root.after(0,preencher)
+
+
+    def _vigiar_tecla(self):
+        # Alt+T (xbindkeys) toca neste arquivo = liga/desliga traducao
+        arq = os.path.expanduser("~/.config/unichat_toggle")
+        ultimo = os.path.getmtime(arq) if os.path.exists(arq) else 0
+        while True:
+            time.sleep(0.3)
+            try:
+                m = os.path.getmtime(arq)
+            except Exception:
+                continue
+            if m != ultimo:
+                ultimo = m
+                self.root.after(0, self.alternar)
+
+    def enviar(self):
+        texto_pt = self.entrada.get().strip()
+        if not texto_pt:
+            return
+        destino = IDIOMAS_SAIDA[self.idioma_var.get()]
+        trad = traduzir(texto_pt, "pt", destino)
+        if not trad:
+            self.escrever("Falha ao traduzir sua mensagem.\n")
+            return
+        self.escrever(f"Voce ({destino}): {trad}\n")
+        self.entrada.delete(0, "end")
+        self._digitar_no_jogo(trad)
+
+    def _digitar_no_jogo(self, trad):
+        # v14: envia tambem em outros jogos, no idioma escolhido.
+        # Cada jogo tem sua tecla de chat: 7 Days usa T,
+        # Counter-Strike 2 usa Y (chat geral).
+        # Mesma busca tolerante da deteccao: o titulo muda
+        # conforme Proton/versao ("7 Days To Die", "7 Days to Die").
+        jogos = (
+            ("7 Days To Die", "t"),
+            ("7 Days to Die", "t"),
+            ("7 Days", "t"),
+            ("Counter-Strike", "y"),
+            ("Counter Strike", "y"),
+            ("CS2", "y"),
+            ("Minecraft", "t"),
+            ("Rust", "Return"),
+            ("VALORANT", "Return"),
+            ("Valorant", "Return"),
+        )
+        wid = ""
+        tecla_chat = "t"
+        for padrao, tecla in jogos:
+            achados = rodar(["xdotool", "search", "--name", padrao])
+            if achados:
+                wid = achados.splitlines()[0].strip()
+                tecla_chat = tecla
+                break
+        if not wid:
+            nome = rodar(["xdotool", "getactivewindow", "getwindowname"])
+            for padrao, tecla in jogos:
+                if padrao in nome:
+                    wid = rodar(["xdotool", "getactivewindow"])
+                    tecla_chat = tecla
+                    break
+        # Tecla escolhida na mao vence o automatico.
+        escolha = self.tecla_var.get()
+        if escolha != "Automatico":
+            tecla_chat = "Return" if escolha == "Enter" else escolha.lower()
+        if not wid:
+            # v15: titulo do CS2 no Linux nem sempre casa com a
+            # busca. Se ele escolheu a tecla na mao, envia para a
+            # janela ativa mesmo sem reconhecer o jogo.
+            if escolha == "Automatico":
+                self.escrever("Nenhum jogo conhecido aberto. "
+                              "Escolha a tecla de chat na mao "
+                              "(CS = Y) e envie de novo.\n")
+                return
+            wid = rodar(["xdotool", "getactivewindow"])
+        subprocess.run(["xdotool", "windowactivate", "--sync", wid],
+                       capture_output=True, timeout=10)
+        subprocess.run(["xdotool", "key", tecla_chat],
+                       capture_output=True, timeout=10)
+        time.sleep(0.4)
+        subprocess.run(["xdotool", "type", "--delay", "20", "--", trad],
+                       capture_output=True, timeout=20)
+        subprocess.run(["xdotool", "key", "Return"],
+                       capture_output=True, timeout=10)
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    TradutorApp(root)
+    root.mainloop()
