@@ -1,62 +1,67 @@
-# UniChat — tradutor de chat de jogos
+# UniChat — tradutor universal de chat de jogos
 
-**Versão 1.0** · Linux · gratuito
+**Versão 1.2** · Linux e Windows · gratuito
 
-O UniChat lê o chat do jogo na tela e traduz pra português
-em tempo real. Você escreve em português, ele envia traduzido
-no chat do jogo. Feito pra quem joga em servidor gringo e
-quer entender e responder sem sair do jogo.
+Você joga em servidor de outro país? O UniChat lê o chat do
+jogo na tela e traduz para **a sua língua**. Você responde
+na sua língua e ele envia traduzido no chat do jogo.
 
-![UniChat v1.0](capturas/unichat-v1.0.png)
+Não importa de onde você é: brasileiro, alemão, espanhol,
+francês, italiano, russo, chinês ou quem fala inglês —
+todo mundo lê e responde na própria língua.
 
-## O que ele faz
+![UniChat](capturas/unichat-v1.0.png)
 
-- Traduz o chat do jogo (inglês → português) enquanto você joga
-- Você responde em português e ele envia traduzido no chat
-- **Tradução offline** PT↔EN: depois de instalar os modelos
-  uma vez, traduz sem internet e sem pesar (161 MB os dois
-  sentidos)
-- Overlay arrastável por cima do jogo, com histórico
-- Frases rápidas, notas pra salvar frase e voz pra texto
-- Janela do seu jeito: Compacta, Normal ou Tela cheia
-- Limpa sozinho quando o chat do jogo fecha
-- Nome de item/mod do jogo não é traduzido errado
-  (High Voltage continua High Voltage)
+## Como começar (um arquivo só)
 
-## Instalação (Linux)
+1. Baixe o **launcher** do seu sistema na página de Releases:
+   - Windows: `UniChat-Launcher-Windows.exe`
+   - Linux: `UniChat-Launcher-Linux`
+2. Abra o launcher e escolha a sua língua (bandeira + nome)
+3. Clique em **Instalar** — ele baixa o UniChat e os modelos
+   da sua língua, com o tamanho avisado na tela
+4. Clique em **Abrir o UniChat**
 
-1. Baixe o UniChat e descompacte em `~/tradutor-7dtd`
-2. Instale as dependências do sistema (uma vez só):
+Pronto. Atualizar, voltar para a versão anterior e
+desinstalar também é tudo pelo launcher, nos botões dele.
+Baixou uma língua que não usa mais? No botão
+**Línguas instaladas** do launcher você vê quanto cada
+língua ocupa e remove a que não quer — se usar de novo,
+ela baixa outra vez.
+Nada de descompactar arquivo nem copiar pasta por cima.
 
-   ```
-   sudo apt install tesseract-ocr maim slop xdotool translate-shell python3-tk
-   ```
+> No Linux, a leitura do chat usa ferramentas do sistema.
+> Se faltar alguma, instale uma vez só:
+> `sudo apt install tesseract-ocr maim slop xdotool translate-shell python3-tk`
 
-3. Pra tradução offline (uma vez só, baixa ~200 MB):
+> No Windows, se aparecer o aviso azul do SmartScreen
+> ("aplicativo não reconhecido"), é porque o programa é
+> novo e sem assinatura paga: clique em **Mais informações**
+> e depois em **Executar assim mesmo**.
 
-   ```
-   bash ~/tradutor-7dtd/instalar-offline.sh
-   ```
-
-4. Abra o tradutor:
-
-   ```
-   python3 ~/tradutor-7dtd/tradutor_chat.py
-   ```
-
-## Como usar
+## Como usar no jogo
 
 1. Abra o jogo em **janela sem borda** (não tela cheia
    exclusiva, senão o tradutor não fica por cima)
 2. Clique em **Detectar** e selecione a área do chat
-3. Clique em **Iniciar** — as traduções aparecem na janela
-4. Pra responder: escreva em português e aperte **Enviar**
+3. Clique em **Iniciar** — as traduções aparecem na sua língua
+4. Para responder: escreva na sua língua, escolha para qual
+   língua enviar e aperte **Enviar**
+
+Línguas: português, inglês, espanhol, francês, alemão,
+italiano, russo e chinês. A língua de cada mensagem é
+detectada sozinha. Dá para trocar a sua língua a qualquer
+hora no menu "Minha língua".
+
+A tradução funciona **offline** depois que os modelos da
+sua língua baixam uma vez. Outras línguas só baixam se
+você usar — ninguém baixa tudo sem precisar.
 
 ## Créditos
 
 UniChat © cavalhero6(Doug) — Douglas S. Vieira
 
-Projeto gratuito, feito pra comunidade. Se o UniChat te
+Projeto gratuito, feito para a comunidade. Se o UniChat te
 ajudou e quiser apoiar, aceito Pix de qualquer valor
 (opcional, sem obrigação nenhuma). Obrigado!
 

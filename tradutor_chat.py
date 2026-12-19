@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-UniChat - tradutor de chat de jogos (v1.0)
+UniChat - tradutor universal de chat de jogos (v1.2)
 v1.0: primeira versao publica. Nasceu das versoes de
 teste v15 a v25, testadas em chat real de jogo.
 v25 (teste): visual proprio "forja noturna" (referencias:
@@ -92,23 +92,31 @@ import difflib
 import re
 import os
 import signal
+import shutil
 import queue
 import glob
 import json
+import sys
+import tempfile
+import urllib.parse
+import urllib.request
+import zipfile
 from collections import deque
+
+import unichat_universal as uni
+
+E_WINDOWS = False
+
+
+def pasta_dados():
+    return os.path.expanduser(
+        "~/.local/share/argos-translate")
+
 
 GEOMETRIA_FILE = os.path.expanduser("~/.config/tradutor_chat_geometria.txt")
 PID_FILE = os.path.expanduser("~/.config/tradutor_chat.pid")
-IDIOMAS_SAIDA = {
-    "English": "en",
-    "Espanhol": "es",
-    "Frances": "fr",
-    "Alemao": "de",
-    "Italiano": "it",
-    "Russo": "ru",
-    "Chines": "zh",
-}
-VERSAO = "v1.0"
+IDIOMAS_SAIDA = dict(uni.NOMES_MENU)
+VERSAO = "v1.2"
 INTERVALO = 0.4  # segundos entre capturas (v20; era 0.8 na v19)
 
 # --- v25: visual "forja noturna" + modos de janela ---
@@ -192,8 +200,8 @@ _OFFLINE_OK = None  # None=nao testou, True/False depois
 
 def _achar_modelo(origem, destino):
     padroes = [
-        os.path.expanduser(
-            f"~/.local/share/argos-translate/packages/translate-{origem}_{destino}*"),
+        os.path.join(pasta_dados(), "packages",
+                     f"translate-{origem}_{destino}*"),
         os.path.expanduser(
             f"~/tradutor-7dtd/modelos/translate-{origem}_{destino}*"),
     ]
@@ -234,8 +242,15 @@ def _carregar_modelo(origem, destino):
 def traduzir_offline(linhas, origem, destino):
     """Traduz uma lista de linhas offline. Devolve lista do
     mesmo tamanho, ou None se nao der (ai usa internet)."""
-    if (origem, destino) not in (("en", "pt"), ("pt", "en")):
-        return None
+    if origem == destino:
+        return list(linhas)
+    if f"{origem}_{destino}" not in MODELOS_ARGOS:
+        # pivo pelo ingles: es->en->pt, pt->en->de etc.
+        meio = traduzir_offline(linhas, origem, "en") \
+            if origem != "en" else list(linhas)
+        if meio is None:
+            return None
+        return traduzir_offline(meio, "en", destino)
     modelo = _carregar_modelo(origem, destino)
     if not modelo:
         return None
@@ -262,6 +277,190 @@ def traduzir_offline(linhas, origem, destino):
     except Exception:
         pass
     return None
+
+
+
+# --- v1.1: mais linguas do chat (pedido do Douglas 19/12) ---
+# Servidor europeu: alemao, espanhol, frances, italiano,
+# russo e chines alem do ingles. A deteccao e local e leve
+# (alfabeto + palavras comuns, sem baixar nada). A traducao
+# offline usa os modelos Argos com pivo pelo ingles
+# (ex.: es->en->pt), baixados SOB DEMANDA so da lingua e do
+# sentido usados pela primeira vez: cada modelo pesa de
+# ~65 a ~285 MB, baixar todos de uma vez passaria de 1 GB.
+# Enquanto o modelo nao chega, a reserva online traduz.
+IDIOMAS_CHAT = ("en", "es", "fr", "de", "it", "ru", "zh", "pt")
+NOME_IDIOMA = {"en": "ingles", "es": "espanhol", "fr": "frances",
+               "de": "alemao", "it": "italiano", "ru": "russo",
+               "zh": "chines", "pt": "portugues"}
+# par -> (versao do pacote Argos, tamanho aprox. MB)
+MODELOS_ARGOS = {
+    "en_pt": ("1_9", 81), "pt_en": ("1_9", 80),
+    "es_en": ("1_9", 285), "en_es": ("1_0", 88),
+    "fr_en": ("1_9", 67), "en_fr": ("1_9", 65),
+    "de_en": ("1_3", 151), "en_de": ("1_3", 151),
+    "it_en": ("1_0", 87), "en_it": ("1_0", 88),
+    "ru_en": ("1_9", 156), "en_ru": ("1_9", 196),
+    "zh_en": ("1_9", 74), "en_zh": ("1_9", 71),
+}
+_PALAVRAS_IDIOMA = {
+    "en": "the and you are with this that have for not but can "
+          "need help please thanks where when what selling "
+          "anyone come here good night morning trade price",
+    "es": "el la los las una uno con para por que gracias "
+          "hola donde cuando necesito ayuda vendo compro "
+          "buenas noches amigo tengo quiero",
+    "fr": "le la les une des avec pour merci bonjour ou "
+          "quand besoin aide vends achete bonne nuit ami "
+          "je tu nous vous est dans",
+    "de": "der die das und ich du wir mit fur danke hallo "
+          "wo wann brauche hilfe verkaufe kaufe gute nacht "
+          "freund habe will nicht ist ein eine",
+    "it": "il lo la gli le una uno con per grazie ciao dove "
+          "quando bisogno aiuto vendo compro buona notte "
+          "amico ho voglio non che di",
+    "pt": "o a os as um uma com para obrigado ola onde "
+          "quando preciso ajuda vendo compro boa noite "
+          "amigo tenho quero nao que de",
+}
+_SINAIS_IDIOMA = {  # letras que so aparecem numa lingua
+    "es": "ñ¡¿", "de": "ß", "fr": "êëîïùûÿœ",
+    "it": "ìò", "pt": "ãõç",
+}
+
+def detectar_idioma(texto):
+    """Lingua provavel da linha: en/es/fr/de/it/ru/zh/pt.
+
+    Russo e chines pelo alfabeto (certeiro). Latinas por
+    palavras comuns + letras tipicas; linha curta/ambigua
+    cai pra ingles, que e o padrao do servidor."""
+    t = (texto or "").lower()
+    letras = [c for c in t if c.isalpha()]
+    if not letras:
+        return "en"
+    cirilico = sum("\u0400" <= c <= "\u04ff" for c in letras)
+    if cirilico / len(letras) > 0.3:
+        return "ru"
+    cjk = sum("\u4e00" <= c <= "\u9fff" for c in letras)
+    if cjk / len(letras) > 0.2:
+        return "zh"
+    palavras = re.findall(r"[a-zà-ÿ]+", t)
+    pontos = {}
+    for idioma, lista in _PALAVRAS_IDIOMA.items():
+        conjunto = set(lista.split())
+        pontos[idioma] = sum(2 for p in palavras if p in conjunto)
+    for idioma, sinais in _SINAIS_IDIOMA.items():
+        pontos[idioma] = pontos.get(idioma, 0) + 3 * sum(
+            t.count(s) for s in sinais)
+    # acento agudo/circunflexo generico: pt/es/fr/it, nao en/de
+    if any(c in t for c in "áéíóúâêôàè"):
+        for idioma in ("pt", "es", "fr", "it"):
+            pontos[idioma] = pontos.get(idioma, 0) + 1
+    melhor = max(pontos, key=lambda i: pontos[i])
+    return melhor if pontos[melhor] >= 2 else "en"
+
+def rota_modelos(origem, destino):
+    """Pares offline pra traduzir, com pivo pelo ingles."""
+    if origem == destino:
+        return []
+    if f"{origem}_{destino}" in MODELOS_ARGOS:
+        return [(origem, destino)]
+    return [(origem, "en"), ("en", destino)]
+
+def modelos_faltando(origem, destino):
+    return [(o, d) for o, d in rota_modelos(origem, destino)
+            if not _achar_modelo(o, d)]
+
+def tamanho_download_mb(origem, destino):
+    return sum(MODELOS_ARGOS[f"{o}_{d}"][1]
+               for o, d in modelos_faltando(origem, destino))
+
+_BAIXANDO = set()
+_BAIXANDO_LOCK = threading.Lock()
+_AVISAR_DOWNLOAD = None  # a interface registra aqui
+
+def _baixar_arquivo(url, destino):
+    """Baixa com identificacao: sem User-Agent o servidor
+    dos modelos responde 403 (testado em 19/12/2026)."""
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "UniChat/1.1"})
+    with urllib.request.urlopen(req, timeout=120) as resp, \
+            open(destino, "wb") as f:
+        shutil.copyfileobj(resp, f)
+
+def baixar_modelos_pares(pares, avisar=None):
+    """Baixa so os modelos pedidos que faltam. True se ok."""
+    destino = os.path.join(pasta_dados(), "packages")
+    os.makedirs(destino, exist_ok=True)
+    for origem, alvo in pares:
+        if _achar_modelo(origem, alvo):
+            continue
+        par = f"{origem}_{alvo}"
+        versao, mb = MODELOS_ARGOS[par]
+        if avisar:
+            avisar(f"Baixando traducao offline {par} "
+                   f"(~{mb} MB, uma vez so)...\n")
+        tmp = None
+        try:
+            fd, tmp = tempfile.mkstemp(suffix=".argosmodel")
+            os.close(fd)
+            _baixar_arquivo(
+                f"https://argos-net.com/v1/translate-{par}"
+                f"-{versao}.argosmodel", tmp)
+            with zipfile.ZipFile(tmp) as z:
+                z.extractall(destino)
+        except Exception:
+            return False
+        finally:
+            if tmp and os.path.exists(tmp):
+                os.remove(tmp)
+    with _MODELOS_LOCK:
+        _MODELOS.clear()
+    return all(_achar_modelo(o, d) for o, d in pares)
+
+def garantir_modelos(origem, destino):
+    """Primeiro uso de uma lingua: baixa o modelo dela em
+    segundo plano (avisando o tamanho). A traducao de agora
+    nao espera: usa a reserva online ate o modelo chegar."""
+    faltando = modelos_faltando(origem, destino)
+    if not faltando:
+        return
+    chave = tuple(faltando)
+    with _BAIXANDO_LOCK:
+        if chave in _BAIXANDO:
+            return
+        _BAIXANDO.add(chave)
+    def _baixar():
+        try:
+            ok = baixar_modelos_pares(faltando, _AVISAR_DOWNLOAD)
+            if _AVISAR_DOWNLOAD:
+                lingua = NOME_IDIOMA.get(
+                    origem if destino != "en" else destino, "")
+                _AVISAR_DOWNLOAD(
+                    f"Traducao offline de {lingua} pronta.\n"
+                    if ok else
+                    f"Nao consegui baixar o modelo de {lingua}; "
+                    "continuo pela internet.\n")
+        finally:
+            with _BAIXANDO_LOCK:
+                _BAIXANDO.discard(chave)
+    threading.Thread(target=_baixar, daemon=True).start()
+
+# --- v1.2: tradutor universal (lingua natural) ---
+# Quem usa escolhe a lingua dele uma vez: o chat e traduzido
+# PARA ela e a resposta sai DELA para a lingua escolhida.
+# Nao e so brasileiro falando com estrangeiro: um alemao le
+# portugues em alemao e responde em alemao, por exemplo.
+def traduzir_entrada(linhas, natural):
+    """[(traducao, idioma)] do chat para a lingua natural."""
+    return traduzir_lote_com_idioma(linhas, "auto", natural)
+
+
+def traduzir_saida(texto, natural, destino):
+    """Resposta escrita na lingua natural -> destino."""
+    if natural == destino:
+        return texto
+    return traduzir(texto, natural, destino)
 
 
 # --- v22: glossario Pobx -------------------------------------
@@ -343,16 +542,72 @@ def restaurar_glossario(texto, restaurar):
                        flags=re.IGNORECASE)
     return texto
 
+
+_CODIGO_ONLINE = {"zh": "zh-CN", "pt": "pt-BR"}
+
+
+def _url_online(texto, origem, destino):
+    par = (f"{_CODIGO_ONLINE.get(origem, origem)}|"
+           f"{_CODIGO_ONLINE.get(destino, destino)}")
+    return ("https://api.mymemory.translated.net/get?"
+            + urllib.parse.urlencode({"q": texto, "langpair": par}))
+
+
+def traduzir_online(texto, origem, destino):
+    if not texto.strip():
+        return ""
+    try:
+        req = urllib.request.Request(
+            _url_online(texto[:480], origem, destino),
+            headers={"User-Agent": "UniChat/1.1"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            dados = json.loads(resp.read().decode("utf-8", "replace"))
+        trad = (dados.get("responseData") or {}).get("translatedText", "")
+        # cota gratuita estourada volta como "traducao": nao e
+        if "MYMEMORY WARNING" in trad.upper():
+            return ""
+        return trad.strip()
+    except Exception:
+        return ""
+
 def traduzir(texto, origem, destino):
     if not texto.strip():
         return ""
+    if origem == "auto":
+        origem = detectar_idioma(texto)
+    if origem == destino:
+        return texto
+    garantir_modelos(origem, destino)
     protegido, restaurar = proteger_glossario(texto, origem, destino)
     off = traduzir_offline([protegido], origem, destino)
     if off and off[0]:
         return restaurar_glossario(off[0], restaurar)
     trad = rodar(["trans", "-b", "-no-ansi",
                   f"{origem}:{destino}", "--", protegido])
+    if not trad:
+        trad = traduzir_online(protegido, origem, destino)
     return restaurar_glossario(trad, restaurar) if trad else trad
+
+def traduzir_lote_com_idioma(linhas, origem, destino):
+    """[(traducao, idioma_detectado)] linha a linha."""
+    if origem != "auto":
+        garantir_modelos(origem, destino)
+        return [(t, origem)
+                for t in traduzir_lote(linhas, origem, destino)]
+    idiomas = [detectar_idioma(l) for l in linhas]
+    saida = [""] * len(linhas)
+    for idioma in sorted(set(idiomas)):
+        idx = [i for i, x in enumerate(idiomas) if x == idioma]
+        if idioma == destino:
+            for i in idx:
+                saida[i] = linhas[i]
+            continue
+        garantir_modelos(idioma, destino)
+        trads = traduzir_lote([linhas[i] for i in idx],
+                              idioma, destino)
+        for i, t in zip(idx, trads):
+            saida[i] = t
+    return list(zip(saida, idiomas))
 
 def traduzir_lote(linhas, origem, destino):
     """Lote do chat: offline primeiro, internet de reserva.
@@ -369,11 +624,37 @@ def traduzir_lote(linhas, origem, destino):
     bloco = "\n".join(protegidas)
     trad = rodar(["trans", "-b", "-no-ansi",
                   f"{origem}:{destino}", "--", bloco])
-    if not trad:
-        return []
-    return [restaurar_glossario(t, restaurares[i])
-            if i < len(restaurares) else t
-            for i, t in enumerate(trad.splitlines())]
+    if trad:
+        return [restaurar_glossario(t, restaurares[i])
+                if i < len(restaurares) else t
+                for i, t in enumerate(trad.splitlines())]
+    saida = [restaurar_glossario(
+        traduzir_online(p, origem, destino), r)
+        for p, r in zip(protegidas, restaurares)]
+    return saida if any(saida) else []
+
+
+# OCR nas linguas do chat: so usa as que tiverem o arquivo
+# .traineddata instalado (se faltar, o tesseract inteiro
+# falha; por isso confere antes). Windows: embutidas no
+# .exe. Linux: instalar-offline.sh baixa pra pasta abaixo.
+IDIOMAS_OCR = ("eng", "spa", "fra", "deu", "ita", "rus",
+               "chi_sim")
+
+def _linguas_ocr(tessdata=None):
+    pastas = [tessdata,
+              os.path.join(pasta_dados(), "tessdata"),
+              os.path.expanduser("~/.local/share/tessdata"),
+              os.environ.get("TESSDATA_PREFIX")]
+    pastas += sorted(glob.glob(
+        "/usr/share/tesseract-ocr/*/tessdata"))
+    for pasta in pastas:
+        if pasta and os.path.isdir(pasta):
+            tem = [l for l in IDIOMAS_OCR if os.path.exists(
+                os.path.join(pasta, l + ".traineddata"))]
+            if "eng" in tem:
+                return "+".join(tem), pasta
+    return "eng", tessdata
 
 def ocr_area(geometria, alt=False):
     img = "/tmp/tradutor_chat_cap.png"
@@ -396,8 +677,12 @@ def ocr_area(geometria, alt=False):
                "-grayscale", "Rec709Luminance", "-normalize", grande])
     if os.path.exists(grande) and os.path.getsize(grande) > 0:
         img = grande
-    return rodar(["tesseract", img, "stdout", "-l", "eng",
-                  "--psm", "6"])
+    linguas, pasta_td = _linguas_ocr()
+    cmd = ["tesseract", img, "stdout", "-l", linguas,
+           "--psm", "6"]
+    if pasta_td:
+        cmd += ["--tessdata-dir", pasta_td]
+    return rodar(cmd)
 
 def limpar_linha_chat(linha):
     """Tira o prefixo '[canal] Nome:' e deixa so a mensagem.
@@ -429,7 +714,10 @@ def extrair_nome(linha):
     return m.group(1).strip() if m else ""
 
 def normalizar(linha):
-    return re.sub(r"[^a-z0-9 ]", "", linha.lower()).strip()
+    # mantem letras de qualquer alfabeto (russo/chines nao
+    # podem virar vazio, senao a linha some como "ja vista")
+    return re.sub(r"[^\w ]", "", linha.lower(),
+                  flags=re.UNICODE).replace("_", " ").strip()
 
 # v23: NAO filtrar pelo assunto da conversa. "blood moon",
 # "pobx cash" e "nightmare cash" sairam da lista: jogador
@@ -587,7 +875,7 @@ def extrair_linhas_chat(texto):
                 brutas.append((nome, msg))
             continue
         # continuacao da frase anterior (quebra de linha do chat)
-        if brutas and re.match(r"^[a-z]", linha.strip()):
+        if brutas and linha.strip()[:1].islower():
             cont = linha.strip()
             letras = sum(c.isalpha() for c in cont)
             if (len(cont.split()) >= 3
@@ -800,7 +1088,16 @@ def detectar_chat_jogo():
 class TradutorApp:
     def __init__(self, root):
         self.root = root
-        root.title(f"UniChat {VERSAO} - tradutor de chat de jogos")
+        _cfg = uni.carregar_config()
+        self.natural = _cfg.get("natural")
+        self.destino = _cfg.get("destino")
+        if not self.natural:
+            # primeira abertura sem launcher: escolher a lingua
+            self.natural = self._escolher_lingua_inicial(root)
+            self.destino = uni.destino_padrao(self.natural)
+            uni.salvar_config(self.natural, self.destino)
+        root.title(f"UniChat {VERSAO} - "
+                   f"{uni.texto(self.natural, 'subtitulo')}")
         # v25 visual forja noturna (ver COR no topo)
         root.configure(bg=COR["fundo"])
         root.resizable(True, True)
@@ -860,6 +1157,8 @@ class TradutorApp:
 
         self.geometria = ""
         self.rodando = False
+        self._status_chave = "parado"
+        self._status_cor = None
         self.vistas = VistasRecentes()
         # v23: linhas enfileiradas/traduzindo (ainda nao vistas).
         # So viram vistas depois da traducao dar certo.
@@ -914,12 +1213,13 @@ class TradutorApp:
         titulos.pack(side="left", fill="x", expand=True, pady=4)
         tk.Label(titulos, text="UniChat", bg=COR["cartao"], fg=COR["texto"],
                  font=("DejaVu Sans", 17, "bold"), anchor="w").pack(fill="x")
-        tk.Label(titulos,
-                 text=f"{VERSAO} \u00b7 tradutor de chat \u00b7 \u00a9 cavalhero6(Doug)",
+        self._subtitulo = tk.Label(titulos,
+                 text=f"{VERSAO} \u00b7 {uni.texto(self.natural, 'subtitulo')} \u00b7 \u00a9 cavalhero6(Doug)",
                  bg=COR["cartao"], fg=COR["suave"],
-                 font=("DejaVu Sans", 8, "italic"), anchor="w").pack(fill="x")
+                 font=("DejaVu Sans", 8, "italic"), anchor="w")
+        self._subtitulo.pack(fill="x")
         # pilula de status (Parado/Traduzindo/Aguardando)
-        self.status = tk.Label(cab, text="\u25cf Parado", bg=COR["cartao2"],
+        self.status = tk.Label(cab, text="\u25cf " + uni.texto(self.natural, "parado"), bg=COR["cartao2"],
                                fg=COR["suave"], font=("DejaVu Sans", 9, "bold"),
                                padx=10, pady=4,
                                highlightbackground=COR["borda"],
@@ -930,32 +1230,43 @@ class TradutorApp:
 
         topo = ttk.Frame(root)
         topo.pack(fill="x", padx=8, pady=6)
-        ttk.Button(topo, text="Detectar", width=9,
-                   command=self.detectar_area).pack(side="left")
+        self._btn_detectar = ttk.Button(topo, text=uni.texto(self.natural, "detectar"), width=12,
+                   command=self.detectar_area)
+        self._btn_detectar.pack(side="left")
         self._topo_opcionais = []
-        for rotulo, comando in (("Area", self.selecionar_area),
-                                ("Selecao", self.traduzir_selecao)):
-            botao = ttk.Button(topo, text=rotulo, width=len(rotulo)+1, command=comando)
+        self._btn_area = ttk.Button(
+            topo, text=uni.texto(self.natural, "area"), width=12,
+            command=self.selecionar_area)
+        self._btn_selecao = ttk.Button(
+            topo, text=uni.texto(self.natural, "selecao"), width=12,
+            command=self.traduzir_selecao)
+        for botao in (self._btn_area, self._btn_selecao):
             botao.pack(side="left", padx=4)
             self._topo_opcionais.append(botao)
-        ttk.Button(topo, text="Limpar", width=7,
-                   command=self.limpar).pack(side="left", padx=4)
-        self.btn_iniciar = ttk.Button(topo, text="\u25b6 Iniciar", width=10, style="Accent.TButton",
+        self._btn_limpar = ttk.Button(topo, text=uni.texto(self.natural, "limpar"), width=10,
+                   command=self.limpar)
+        self._btn_limpar.pack(side="left", padx=4)
+        self.btn_iniciar = ttk.Button(topo, text=uni.texto(self.natural, "iniciar"), width=12, style="Accent.TButton",
                                       command=self.alternar)
         self.btn_iniciar.pack(side="left", padx=6)
-        ttk.Button(topo, text="Fechar", width=7,
-                   command=self.fechar).pack(side="right")
+        self._btn_fechar = ttk.Button(topo, text=uni.texto(self.natural, "fechar"), width=10,
+                   command=self.fechar)
+        self._btn_fechar.pack(side="right")
         # escolha do conforto: tamanho da janela
         janela = ttk.Frame(root)
         janela.pack(fill="x", padx=8, pady=(0, 2))
-        ttk.Label(janela, text="Janela:").pack(side="left")
-        self.modo_var = tk.StringVar(value=self.modo_janela)
-        ttk.OptionMenu(janela, self.modo_var, self.modo_janela,
-                       *MODOS_JANELA,
-                       command=self.aplicar_modo_janela).pack(side="left", padx=4)
+        self._rotulo_janela = ttk.Label(janela, text=uni.texto(self.natural, "janela"))
+        self._rotulo_janela.pack(side="left")
+        self.modo_var = tk.StringVar(
+            value=self._rotulo_modo(self.modo_janela))
+        self._menu_modo = ttk.OptionMenu(
+            janela, self.modo_var,
+            self._rotulo_modo(self.modo_janela))
+        self._menu_modo.pack(side="left", padx=4)
+        self._montar_menu_modo()
         self._dica_janela = ttk.Label(
             janela,
-            text="Esc sai da tela cheia",
+            text=uni.texto(self.natural, "dica_tela_cheia"),
             style="Suave.TLabel")
         self._dica_janela.pack(side="left")
         self._linha_janela = janela
@@ -964,9 +1275,10 @@ class TradutorApp:
                               highlightbackground=COR["borda"],
                               highlightthickness=1)
         cartao_log.pack(fill="both", expand=True, padx=8, pady=4)
-        tk.Label(cartao_log, text="\u2694  TRADUCOES", bg=COR["cartao"],
+        self._rotulo_traducoes = tk.Label(cartao_log, text=uni.texto(self.natural, "traducoes"), bg=COR["cartao"],
                  fg=COR["ouro"], font=("DejaVu Sans", 8, "bold"),
-                 anchor="w").pack(fill="x", padx=8, pady=(5, 0))
+                 anchor="w")
+        self._rotulo_traducoes.pack(fill="x", padx=8, pady=(5, 0))
         self.log = scrolledtext.ScrolledText(cartao_log, wrap="word",
                                              state="disabled", height=10,
                                              bg=COR["cartao"], fg=COR["texto"],
@@ -983,41 +1295,74 @@ class TradutorApp:
         self.log.tag_configure("aviso", foreground=COR["suave"],
                                font=("DejaVu Sans", 9, "italic"))
 
-        ttk.Label(root, text="Responder em PT-BR (traduz para o idioma abaixo):").pack(anchor="w", padx=8)
+        self._rotulo_responder = ttk.Label(
+            root, text=uni.texto(self.natural, "responder"))
+        self._rotulo_responder.pack(anchor="w", padx=8)
         linha = ttk.Frame(root)
         linha.pack(fill="x", padx=8, pady=4)
-        self.idioma_var = tk.StringVar(value="English")
-        ttk.OptionMenu(linha, self.idioma_var,
-                       "English", *IDIOMAS_SAIDA.keys()).pack(side="left")
+        self._rotulo_minha = ttk.Label(
+            linha, text=uni.texto(self.natural, "minha_lingua"))
+        self._rotulo_minha.pack(side="left", padx=(0, 2))
+        self.natural_var = tk.StringVar(
+            value=uni.nome_menu(self.natural))
+        ttk.OptionMenu(
+            linha, self.natural_var, uni.nome_menu(self.natural),
+            *[uni.nome_menu(c) for c in uni.CODIGOS],
+            command=self._trocar_natural).pack(side="left")
+        self._rotulo_destino = ttk.Label(
+            linha, text=uni.texto(self.natural, "enviar_para"))
+        self._rotulo_destino.pack(side="left", padx=(6, 2))
+        self.idioma_var = tk.StringVar(
+            value=uni.nome_menu(self.destino))
+        ttk.OptionMenu(
+            linha, self.idioma_var, uni.nome_menu(self.destino),
+            *[uni.nome_menu(c) for c in uni.CODIGOS],
+            command=self._trocar_destino).pack(side="left")
         # v14: tecla do chat. Automatico = pela lista de jogos
         # conhecidos; ou o usuario escolhe a tecla na mao.
-        ttk.Label(linha, text="Chat:").pack(side="left", padx=(6, 2))
-        self.tecla_var = tk.StringVar(value="Automatico")
-        ttk.OptionMenu(linha, self.tecla_var, "Automatico",
-                       "Automatico", "T", "Y", "U", "Enter").pack(side="left")
+        self._rotulo_chat = ttk.Label(linha, text=uni.texto(self.natural, "chat"))
+        self._rotulo_chat.pack(side="left", padx=(6, 2))
+        self._tecla_escolha = "Automatico"
+        self.tecla_var = tk.StringVar(
+            value=uni.texto(self.natural, "automatico"))
+        self._menu_tecla = ttk.OptionMenu(
+            linha, self.tecla_var,
+            uni.texto(self.natural, "automatico"))
+        self._menu_tecla.pack(side="left")
+        self._montar_menu_tecla()
         self.entrada = ttk.Entry(linha)
         self.entrada.pack(side="left", fill="x", expand=True, padx=6)
         self.entrada.bind("<Return>", lambda e: self.enviar())
-        ttk.Button(linha, text="Enviar", width=8, style="Accent.TButton", command=self.enviar).pack(side="left")
+        self._btn_enviar = ttk.Button(linha, text=uni.texto(self.natural, "enviar"), width=10, style="Accent.TButton", command=self.enviar)
+        self._btn_enviar.pack(side="left")
         frases = ttk.Frame(root); frases.pack(fill="x", padx=8, pady=2)
         self._frases = frases
-        _lista = ["Cuidado!","Me cura, por favor","Bom jogo!","Onde voce esta?",
-                  "Preciso de ajuda","Obrigado!","Vamos la","Espera um pouco"]
+        _lista = uni.FRASES_RAPIDAS[self.natural]
+        self._botoes_frases = []
         for _i in range(0, len(_lista), 4):  # 2 fileiras, nao corta
             _fileira = ttk.Frame(frases); _fileira.pack(fill="x", pady=1)
             for frase in _lista[_i:_i+4]:
-                ttk.Button(_fileira, text=frase, width=len(frase)+1,
-                           command=lambda f=frase: self.enviar_frase(f)).pack(side="left", padx=1)
+                _b = ttk.Button(_fileira, text=frase, width=len(frase)+1,
+                           command=lambda f=frase: self.enviar_frase(f))
+                _b.pack(side="left", padx=1)
+                self._botoes_frases.append(_b)
         extra = ttk.Frame(root); extra.pack(fill="x", padx=8, pady=(2, 8))
         self._extra = extra
-        self.btn_voz = ttk.Button(extra, text="Falar (gravar)", width=14, command=self.alternar_voz); self.btn_voz.pack(side="left")
-        ttk.Button(extra, text="Overlay", width=8, command=self.modo_overlay).pack(side="left", padx=4)
-        ttk.Button(extra, text="Salvar frase", width=13, command=self.salvar_frase).pack(side="left", padx=4)
-        ttk.Button(extra, text="Notas", width=6, command=self.alternar_notas).pack(side="left")
-        ttk.Button(extra, text="Historico", width=10, command=self.modo_overlay).pack(side="left", padx=4)
+        self.btn_voz = ttk.Button(extra, text=uni.texto(self.natural, "voz"), width=18, command=self.alternar_voz); self.btn_voz.pack(side="left")
+        self._btn_overlay = ttk.Button(extra, text=uni.texto(self.natural, "overlay"), width=10, command=self.modo_overlay)
+        self._btn_overlay.pack(side="left", padx=4)
+        self._btn_salvar = ttk.Button(extra, text=uni.texto(self.natural, "salvar_frase"), width=16, command=self.salvar_frase)
+        self._btn_salvar.pack(side="left", padx=4)
+        self._btn_notas = ttk.Button(extra, text=uni.texto(self.natural, "notas"), width=10, command=self.alternar_notas)
+        self._btn_notas.pack(side="left")
+        self._btn_historico = ttk.Button(extra, text=uni.texto(self.natural, "historico"), width=12, command=self.modo_overlay)
+        self._btn_historico.pack(side="left", padx=4)
         # v19: painel de notas (escondido ate clicar em Notas)
         self.painel_notas = ttk.Frame(root)
-        ttk.Label(self.painel_notas, text="Frases salvas (original -> traducao):").pack(anchor="w", padx=6)
+        self._rotulo_notas = ttk.Label(
+            self.painel_notas,
+            text=uni.texto(self.natural, "notas_titulo"))
+        self._rotulo_notas.pack(anchor="w", padx=6)
         self.lista_notas = tk.Listbox(self.painel_notas, height=6,
                                       bg=COR["cartao"], fg=COR["texto"],
                                       selectbackground=COR["ouro"],
@@ -1027,10 +1372,26 @@ class TradutorApp:
         self.lista_notas.pack(fill="x", padx=6, pady=2)
         botoes_notas = ttk.Frame(self.painel_notas)
         botoes_notas.pack(fill="x", padx=6, pady=2)
-        ttk.Button(botoes_notas, text="Copiar traducao", width=16, command=self.copiar_nota).pack(side="left")
-        ttk.Button(botoes_notas, text="Enviar pro jogo", width=16, command=self.enviar_nota).pack(side="left", padx=4)
-        ttk.Button(botoes_notas, text="Excluir nota", width=13, command=self.apagar_nota).pack(side="left")
-        ttk.Button(botoes_notas, text="Excluir todas", width=14, command=self.excluir_todas_notas).pack(side="left", padx=4)
+        self._btn_copiar_nota = ttk.Button(
+            botoes_notas,
+            text=uni.texto(self.natural, "copiar_traducao"),
+            width=20, command=self.copiar_nota)
+        self._btn_copiar_nota.pack(side="left")
+        self._btn_enviar_nota = ttk.Button(
+            botoes_notas,
+            text=uni.texto(self.natural, "enviar_jogo"),
+            width=18, command=self.enviar_nota)
+        self._btn_enviar_nota.pack(side="left", padx=4)
+        self._btn_excluir_nota = ttk.Button(
+            botoes_notas,
+            text=uni.texto(self.natural, "excluir_nota"),
+            width=18, command=self.apagar_nota)
+        self._btn_excluir_nota.pack(side="left")
+        self._btn_excluir_todas = ttk.Button(
+            botoes_notas,
+            text=uni.texto(self.natural, "excluir_todas"),
+            width=16, command=self.excluir_todas_notas)
+        self._btn_excluir_todas.pack(side="left", padx=4)
         self._notas_visivel = False
         self._atualizar_lista_notas()
         self._gravando_voz = None; self._overlay = None; self._overlay_txt = None
@@ -1040,14 +1401,209 @@ class TradutorApp:
                          daemon=True).start()
 
         if self.geometria:
-            self.escrever(f"Area salva: {self.geometria}\nClique em Iniciar ou aperte Alt+T.\n")
+            self.escrever(
+                uni.texto(self.natural, "area_salva",
+                          geometria=self.geometria) + "\n"
+                + uni.texto(self.natural, "clique_iniciar")
+                + "\n")
         self.aplicar_modo_janela(self.modo_janela, salvar=False)
+        global _AVISAR_DOWNLOAD
+        _AVISAR_DOWNLOAD = lambda m: self.root.after(
+            0, self.escrever, m)
         threading.Thread(target=self._avisar_offline, daemon=True).start()
         threading.Thread(target=self._vigiar_tecla, daemon=True).start()
 
 
+    # ---------- v1.2: lingua natural ----------
+    def _escolher_lingua_inicial(self, root):
+        """Primeira abertura: bandeira + nome na propria lingua.
+        Quem abre pelo launcher ja escolheu la e nao ve isto."""
+        escolha = {"codigo": "pt"}
+        janela = tk.Toplevel(root)
+        janela.title("UniChat")
+        janela.configure(bg=COR["fundo"])
+        janela.resizable(False, False)
+        tk.Label(janela, text="UniChat", bg=COR["fundo"],
+                 fg=COR["texto"],
+                 font=("DejaVu Sans", 20, "bold")).pack(pady=(16, 2))
+        tk.Label(janela, text="🌍 " + " / ".join(
+            uni.texto(c, "escolha_lingua").split("?")[0]
+            for c in ("pt", "en", "de")),
+            bg=COR["fundo"], fg=COR["suave"],
+            font=("DejaVu Sans", 10)).pack(padx=20)
+        grade = tk.Frame(janela, bg=COR["fundo"])
+        grade.pack(padx=20, pady=14)
+        def escolher(codigo):
+            escolha["codigo"] = codigo
+            janela.destroy()
+        for i, codigo in enumerate(uni.CODIGOS):
+            bandeira, nome, pais = uni.IDIOMAS[codigo]
+            ttk.Button(grade, text=f"{bandeira}  {nome}\n{pais}",
+                       width=24,
+                       command=lambda c=codigo: escolher(c)
+                       ).grid(row=i // 2, column=i % 2, padx=5, pady=5)
+        janela.protocol("WM_DELETE_WINDOW", janela.destroy)
+        janela.grab_set()
+        root.wait_window(janela)
+        return escolha["codigo"]
+
+    def _trocar_natural(self, nome_menu):
+        self.natural = uni.codigo_do_menu(nome_menu)
+        uni.salvar_config(self.natural, self.destino)
+        self._aplicar_idioma_interface()
+
+    def _trocar_destino(self, nome_menu):
+        self.destino = uni.codigo_do_menu(nome_menu)
+        uni.salvar_config(self.natural, self.destino)
+
+    def _aplicar_idioma_interface(self):
+        """Textos principais na lingua natural escolhida."""
+        n = self.natural
+        self.root.title(f"UniChat {VERSAO} - "
+                        f"{uni.texto(n, 'subtitulo')}")
+        pares = [
+            (getattr(self, "_subtitulo", None),
+             f"{VERSAO} \u00b7 {uni.texto(n, 'subtitulo')} "
+             "\u00b7 \u00a9 cavalhero6(Doug)"),
+            (getattr(self, "_btn_detectar", None),
+             uni.texto(n, "detectar")),
+            (getattr(self, "_btn_area", None),
+             uni.texto(n, "area")),
+            (getattr(self, "_btn_selecao", None),
+             uni.texto(n, "selecao")),
+            (getattr(self, "_dica_janela", None),
+             uni.texto(n, "dica_tela_cheia")),
+            (getattr(self, "_rotulo_notas", None),
+             uni.texto(n, "notas_titulo")),
+            (getattr(self, "_btn_copiar_nota", None),
+             uni.texto(n, "copiar_traducao")),
+            (getattr(self, "_btn_enviar_nota", None),
+             uni.texto(n, "enviar_jogo")),
+            (getattr(self, "_btn_excluir_nota", None),
+             uni.texto(n, "excluir_nota")),
+            (getattr(self, "_btn_excluir_todas", None),
+             uni.texto(n, "excluir_todas")),
+            (getattr(self, "_btn_limpar", None),
+             uni.texto(n, "limpar")),
+            (getattr(self, "_btn_fechar", None),
+             uni.texto(n, "fechar")),
+            (getattr(self, "_rotulo_janela", None),
+             uni.texto(n, "janela")),
+            (getattr(self, "_rotulo_traducoes", None),
+             uni.texto(n, "traducoes")),
+            (getattr(self, "_rotulo_responder", None),
+             uni.texto(n, "responder")),
+            (getattr(self, "_rotulo_minha", None),
+             uni.texto(n, "minha_lingua")),
+            (getattr(self, "_rotulo_destino", None),
+             uni.texto(n, "enviar_para")),
+            (getattr(self, "_rotulo_chat", None),
+             uni.texto(n, "chat")),
+            (getattr(self, "_btn_enviar", None),
+             uni.texto(n, "enviar")),
+            (getattr(self, "btn_voz", None),
+             uni.texto(n, "parar_enviar"
+                       if getattr(self, "_gravando_voz", None)
+                       else "voz")),
+            (getattr(self, "_btn_overlay", None),
+             uni.texto(n, "overlay")),
+            (getattr(self, "_btn_salvar", None),
+             uni.texto(n, "salvar_frase")),
+            (getattr(self, "_btn_notas", None),
+             uni.texto(n, "notas")),
+            (getattr(self, "_btn_historico", None),
+             uni.texto(n, "historico")),
+        ]
+        for widget, texto in pares:
+            if widget is not None:
+                try:
+                    widget.config(text=texto)
+                except Exception:
+                    pass
+        if getattr(self, "btn_iniciar", None) is not None:
+            self.btn_iniciar.config(text=uni.texto(
+                n, "parar" if self.rodando else "iniciar"))
+        # selo de estado: mesma chave, lingua nova (era o
+        # "Gestoppt" que ficava depois de trocar p/ portugues)
+        if getattr(self, "status", None) is not None:
+            chave = getattr(self, "_status_chave", None) or (
+                "traduzindo" if self.rodando else "parado")
+            self._status(uni.texto(n, chave),
+                         getattr(self, "_status_cor", None),
+                         chave=chave)
+        # caixinhas de lingua acompanham a escolha
+        if getattr(self, "natural_var", None) is not None:
+            self.natural_var.set(uni.nome_menu(n))
+        # menus de modo/tecla e botoes do overlay aberto
+        self._montar_menu_modo()
+        self._montar_menu_tecla()
+        for chave, botao in getattr(
+                self, "_botoes_overlay", {}).items():
+            try:
+                botao.config(text=uni.texto(n, chave))
+            except Exception:
+                pass
+        for botao, frase in zip(
+                getattr(self, "_botoes_frases", []),
+                uni.FRASES_RAPIDAS[n]):
+            botao.config(text=frase, width=len(frase) + 2,
+                         command=lambda f=frase: self.enviar_frase(f))
+
     # ---------- v25: visual / modos de janela ----------
-    def _status(self, texto, cor=None):
+    _CHAVES_MODO = {"Compacta": "modo_compacta",
+                    "Normal": "modo_normal",
+                    "Tela cheia": "modo_tela_cheia"}
+
+    def _rotulo_modo(self, modo):
+        return uni.texto(self.natural,
+                         self._CHAVES_MODO[normalizar_modo(modo)])
+
+    def _montar_menu_modo(self):
+        """Menu do modo de janela na lingua atual; o valor
+        guardado continua sendo o modo interno."""
+        menu = getattr(self, "_menu_modo", None)
+        if menu is None:
+            return
+        try:
+            itens = menu["menu"]
+            itens.delete(0, "end")
+            for modo in MODOS_JANELA:
+                itens.add_command(
+                    label=self._rotulo_modo(modo),
+                    command=lambda m=modo:
+                        self.aplicar_modo_janela(m))
+            self.modo_var.set(self._rotulo_modo(self.modo_janela))
+        except Exception:
+            pass
+
+    def _montar_menu_tecla(self):
+        """Menu da tecla do chat; so o Automatico traduz,
+        T/Y/U/Enter sao teclas. Valor interno nao muda."""
+        menu = getattr(self, "_menu_tecla", None)
+        if menu is None:
+            return
+        def escolher(valor):
+            self._tecla_escolha = valor
+            self.tecla_var.set(
+                uni.texto(self.natural, "automatico")
+                if valor == "Automatico" else valor)
+        try:
+            itens = menu["menu"]
+            itens.delete(0, "end")
+            for valor in ("Automatico", "T", "Y", "U", "Enter"):
+                itens.add_command(
+                    label=(uni.texto(self.natural, "automatico")
+                           if valor == "Automatico" else valor),
+                    command=lambda v=valor: escolher(v))
+            escolher(getattr(self, "_tecla_escolha",
+                             "Automatico"))
+        except Exception:
+            pass
+
+    def _status(self, texto, cor=None, chave=None):
+        if chave:
+            self._status_chave = chave
+            self._status_cor = cor
         try:
             self.status.config(text=f"\u25cf {texto}",
                                fg=cor or COR["suave"])
@@ -1066,7 +1622,7 @@ class TradutorApp:
         modo = normalizar_modo(modo)
         self.modo_janela = modo
         if getattr(self, "modo_var", None) is not None:
-            self.modo_var.set(modo)
+            self.modo_var.set(self._rotulo_modo(modo))
         if salvar:
             salvar_modo_janela(modo)
         compacta = modo == "Compacta"
@@ -1248,10 +1804,9 @@ class TradutorApp:
 
     def _avisar_offline(self):
         ok = _carregar_modelo("en", "pt") and _carregar_modelo("pt", "en")
-        msg = ("Traducao OFFLINE pronta (PT<->EN, sem internet).\n"
-               if ok else
-               "Modelo offline nao encontrado: usando internet (trans). "
-               "Rode o instalar-offline.sh pra baixar os modelos.\n")
+        msg = uni.texto(
+            self.natural,
+            "offline_pronta" if ok else "offline_ausente") + "\n"
         self.root.after(0, self.escrever, msg)
 
     def fechar(self):
@@ -1303,8 +1858,9 @@ class TradutorApp:
             algum_sucesso = False
             for ini in range(0, len(linhas), 15):
                 lote = linhas[ini:ini + 15]
-                trad_linhas = traduzir_lote(
-                    [l[1] for l in lote], "en", "pt")
+                com_idioma = traduzir_entrada(
+                    [l[1] for l in lote], self.natural)
+                trad_linhas = [t for t, _ in com_idioma]
                 # v24: chat fechou e a tela limpou enquanto
                 # traduzia: nao mostra, nao marca vista,
                 # libera pra traduzir quando o chat voltar.
@@ -1315,7 +1871,12 @@ class TradutorApp:
                 sucessos = confirmar_traduzidas(
                     lote, trad_linhas, self.vistas, self.em_voo)
                 algum_sucesso = algum_sucesso or bool(sucessos)
+                idiomas_lote = {l[1]: i for l, (_, i)
+                                in zip(lote, com_idioma)}
                 for nome, linha, t in sucessos:
+                    idioma_linha = idiomas_lote.get(linha, "en")
+                    if idioma_linha != self.natural:
+                        linha = f"[{idioma_linha}] {linha}"
                     self.ultimas.append((linha, t))
                     self.ultimas = self.ultimas[-30:]
                     hora = self._registrar_historico(nome, linha, t)
@@ -1384,7 +1945,8 @@ class TradutorApp:
             pass
 
     def detectar_area(self):
-        self._status("Detectando...", COR["ouro_claro"])
+        self._status(uni.texto(self.natural, "detectando"),
+                     COR["ouro_claro"], chave="detectando")
         threading.Thread(target=self._detectar_area_thread, daemon=True).start()
 
     def _amostrar(self):
@@ -1405,14 +1967,17 @@ class TradutorApp:
 
     def _detectar_resultado(self, geo):
         if not geo:
-            self._status("Nao detectado", COR["perigo"])
+            self._status(uni.texto(self.natural,
+                                   "nao_detectado"),
+                         COR["perigo"], chave="nao_detectado")
             self.escrever("Nao achei a janela do 7 Days To Die aberta.\n"
                           "Abra o jogo primeiro, ou use Selecionar area.\n")
             return
         self.geometria = geo
         os.makedirs(os.path.dirname(GEOMETRIA_FILE), exist_ok=True)
         open(GEOMETRIA_FILE, "w").write(geo)
-        self._status("Area OK", COR["traducao"])
+        self._status(uni.texto(self.natural, "area_ok"),
+                     COR["traducao"], chave="area_ok")
         self.escrever(f"Chat detectado: {geo}\n"
                       "Escondendo a janelinha para ler uma amostra...\n")
         self._amostrar()
@@ -1479,12 +2044,14 @@ class TradutorApp:
             return
         self.rodando = not self.rodando
         if self.rodando:
-            self.btn_iniciar.config(text="\u25a0 Parar")
-            self._status("Traduzindo...", COR["traducao"])
+            self.btn_iniciar.config(text=uni.texto(self.natural, "parar"))
+            self._status(uni.texto(self.natural, "traduzindo"),
+                         COR["traducao"], chave="traduzindo")
             threading.Thread(target=self.loop, daemon=True).start()
         else:
-            self.btn_iniciar.config(text="\u25b6 Iniciar")
-            self._status("Parado", COR["suave"])
+            self.btn_iniciar.config(text=uni.texto(self.natural, "iniciar"))
+            self._status(uni.texto(self.natural, "parado"),
+                         COR["suave"], chave="parado")
 
     def loop(self):
         # v7: sem a trava de "jogo ativo". Antes o OCR so rodava
@@ -1564,8 +2131,12 @@ class TradutorApp:
             ov.attributes("-alpha",self._ov_alpha[0])
         def limpar_ov():
             txt.config(state="normal"); txt.delete("1.0","end"); txt.config(state="disabled")
-        for rot,fn in [("A-",lambda:fonte(-1)),("A+",lambda:fonte(1)),("Transparencia",lambda:alpha(-0.1)),("Solido",lambda:alpha(0.1)),("Limpar",limpar_ov),("Copiar historico",self.copiar_historico)]:
-            tk.Button(barra,text=rot,command=fn,bg=COR["cartao2"],fg=COR["texto"],activebackground=COR["ouro"],activeforeground="#1a1405",font=("DejaVu Sans",8),borderwidth=0,padx=6,pady=2).pack(side="left",padx=1,pady=2)
+        self._botoes_overlay={}
+        for chave,rot,fn in [(None,"A-",lambda:fonte(-1)),(None,"A+",lambda:fonte(1)),("transparencia",None,lambda:alpha(-0.1)),("solido",None,lambda:alpha(0.1)),("limpar",None,limpar_ov),("copiar_historico",None,self.copiar_historico)]:
+            rot=rot or uni.texto(self.natural,chave)
+            _b=tk.Button(barra,text=rot,command=fn,bg=COR["cartao2"],fg=COR["texto"],activebackground=COR["ouro"],activeforeground="#1a1405",font=("DejaVu Sans",8),borderwidth=0,padx=6,pady=2)
+            _b.pack(side="left",padx=1,pady=2)
+            if chave: self._botoes_overlay[chave]=_b
         txt.pack(fill="both",expand=True); txt.config(state="disabled")
         def ini(e): ov._dx,ov._dy=e.x_root-ov.winfo_x(),e.y_root-ov.winfo_y()
         def mov(e): ov.geometry(f"+{e.x_root-ov._dx}+{e.y_root-ov._dy}")
@@ -1587,21 +2158,25 @@ class TradutorApp:
                 quem = f"{nome}: " if nome else ""
                 txt.insert("end", f"[{hora}] {quem}{original}\n-> {traducao}\n\n")
         else:
-            txt.insert("end", "aguardando traducoes...\n")
+            txt.insert("end", uni.texto(self.natural,
+                       "aguardando_traducoes") + "\n")
         txt.see("end"); txt.config(state="disabled")
         ov.lift()
         self.escrever("Overlay ligado: arrasta ele pra onde quiser.\n")
     def alternar_voz(self):
         if self._gravando_voz is None:
             self._gravando_voz=subprocess.Popen(["arecord","-f","cd","/tmp/tradutor_voz.wav"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-            self.btn_voz.config(text="Parar e enviar"); self.escrever("Gravando...\n")
+            self.btn_voz.config(text=uni.texto(
+                self.natural, "parar_enviar"))
+            self.escrever(uni.texto(self.natural, "gravando")
+                          + "\n")
         else:
             proc,self._gravando_voz=self._gravando_voz,None; proc.terminate()
-            self.btn_voz.config(text="Falar (gravar)")
+            self.btn_voz.config(text=uni.texto(self.natural, "voz"))
             threading.Thread(target=self._processar_voz,daemon=True).start()
     def _processar_voz(self):
         modelo=os.path.expanduser("~/whisper/ggml-tiny.bin")
-        saida=rodar(["whisper-cli","-m",modelo,"-l","pt","-nt","-np","-f","/tmp/tradutor_voz.wav"],timeout=120)
+        saida=rodar(["whisper-cli","-m",modelo,"-l",self.natural,"-nt","-np","-f","/tmp/tradutor_voz.wav"],timeout=120)
         texto=" ".join(saida.split()).strip()
         if not texto or "background" in texto.lower():
             self.root.after(0,self.escrever,"Nao ouvi nada do microfone.\n"); return
@@ -1625,15 +2200,16 @@ class TradutorApp:
                 self.root.after(0, self.alternar)
 
     def enviar(self):
-        texto_pt = self.entrada.get().strip()
-        if not texto_pt:
+        texto_natural = self.entrada.get().strip()
+        if not texto_natural:
             return
-        destino = IDIOMAS_SAIDA[self.idioma_var.get()]
-        trad = traduzir(texto_pt, "pt", destino)
+        destino = uni.codigo_do_menu(self.idioma_var.get())
+        trad = traduzir_saida(texto_natural, self.natural, destino)
         if not trad:
-            self.escrever("Falha ao traduzir sua mensagem.\n")
+            self.escrever(uni.texto(self.natural, "falha_envio") + "\n")
             return
-        self.escrever(f"Voce ({destino}): {trad}\n")
+        self.escrever(f"{uni.texto(self.natural, 'voce')} "
+                      f"({destino}): {trad}\n")
         self.entrada.delete(0, "end")
         self._digitar_no_jogo(trad)
 
@@ -1671,7 +2247,8 @@ class TradutorApp:
                     tecla_chat = tecla
                     break
         # Tecla escolhida na mao vence o automatico.
-        escolha = self.tecla_var.get()
+        escolha = getattr(self, "_tecla_escolha",
+                          "Automatico")
         if escolha != "Automatico":
             tecla_chat = "Return" if escolha == "Enter" else escolha.lower()
         if not wid:

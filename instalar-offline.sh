@@ -22,4 +22,14 @@ for par in en_pt pt_en; do
     rm -rf "$tmp"
   fi
 done
+echo "== OCR nas linguas do chat (espanhol, frances, alemao, italiano, russo, chines) =="
+TD="$HOME/.local/share/tessdata"
+mkdir -p "$TD"
+for l in eng spa fra deu ita rus chi_sim; do
+  if [ ! -f "$TD/$l.traineddata" ]; then
+    wget -q -O "$TD/$l.traineddata" \
+      "https://github.com/tesseract-ocr/tessdata_fast/raw/main/$l.traineddata" \
+      || echo "  (nao consegui $l, segue sem ele)"
+  fi
+done
 echo "Pronto! Abre o UniChat: ele avisa 'Traducao OFFLINE pronta'."
